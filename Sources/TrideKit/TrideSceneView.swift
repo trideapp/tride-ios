@@ -22,8 +22,11 @@
 ///   next frame, the scene's animations untouched.
 /// - The view builds the scene from the runtime's own description of it (the core's scene record);
 ///   one the runtime hands none of reaches `onError` as `TrideKitSceneNotBuiltError`.
+/// - macOS 14+ (AppKit): the same API; `handlesTouches` is the mouse — the primary button's
+///   press, drag and release, a hover while the scene plays, the pointer leaving the view. No wheel
+///   or pinch. It draws only with the real bridge (`FilamentMacOS` trait, or the released package).
 
-#if (os(iOS) || targetEnvironment(macCatalyst)) && canImport(SwiftUI) && canImport(MetalKit) && canImport(TrideKitFilamentBridge)
+#if (os(iOS) || os(macOS)) && canImport(SwiftUI) && canImport(MetalKit) && canImport(TrideKitFilamentBridge)
 
 import SwiftUI
 import TrideCore

@@ -1,4 +1,5 @@
-/// SwiftUI `MTKViewRepresentable` owning the `FilamentBridge` lifecycle — the renderer under `TrideSceneView`.
+/// SwiftUI `UIViewRepresentable` over an `MTKView`, owning the `FilamentBridge` lifecycle — the renderer
+/// under `TrideSceneView` on iOS (macOS: `FilamentMetalView+AppKit.swift`).
 ///
 /// ## Public API (`@_spi(TrideTesting)`: Tride's own test hosts; apps use `TrideSceneView`)
 /// - `FilamentMetalView` — creates MTKView, builds the first non-nil `scene` once — at creation or on
@@ -20,7 +21,8 @@
 ///   through reaches the scene's ticks with it); `handlesTouches` gives it the view's finger too.
 ///
 /// ## Non-obvious constraints
-/// - Rendering stays on the main-thread MetalKit delegate path.
+/// - Rendering stays on the main-thread MetalKit delegate path. The rules both platforms share (load,
+///   rate, knobs, pace, the frame by distance) are `SceneViewCoordinator`'s; UIKit's pieces stay here.
 /// - One view loads one scene: another scene needs a new view identity (`.id(…)`).
 /// - `.onDemand` suits scenes without temporal effects (no TAA): a paused or off-screen scene then
 ///   costs no GPU at all. A frame Filament skips keeps `needsRender` up — the next display frame retries.
@@ -117,30 +119,9 @@ import TrideKitFilamentBridge
         self.onBridgeCreated = onBridgeCreated
     }
 
-    public final class Coordinator: NSObject, MTKViewDelegate {
-        var bridge: FilamentBridge?
-        var renderPolicy: RenderPolicy = .continuous
-        /// The scene was handed to the bridge (loaded or failed): the bridge takes one scene.
-        var sceneLoadAttempted = false
-        /// A refused `preferredFPS` was reported (once per view).
-        var refusedRateReported = false
-        /// The render knobs last handed to the scene; `.none` = none handed yet.
-        var handedRenderOverrides: TrideRenderOverrides?? = .none
-        /// Knobs without a scene were reported (once per view).
-        var knobsWithoutSceneReported = false
-        /// Frames the view draws a second (`preferredFramesPerSecond`), for the pace Filament hears.
-        var drawRate = 60
-        /// The pace last handed to the bridge (`RenderRate.filamentPace`); `nil` = none yet.
-        private var handedPace: (refreshRate: Double, interval: Int)?
-        /// Display frames the view was asked to draw (instrumentation: the rate tests count them).
-        private(set) var drawCallbacks = 0
-        /// Where the view stood from the screen at its last display frame.
-        private(set) var screenDistance: ScreenDistance = .onScreen
+    public final class Coordinator: SceneViewCoordinator, MTKViewDelegate {
         /// The layer was shrunk to 1 × 1 on a memory warning while far (its last frame went with it).
         private(set) var layerShrunk = false
-        /// The bridge drew at least one frame (a view that comes near before it was ever on screen
-        /// draws one, so it slides in with a picture).
-        private var drewOnce = false
         weak var view: MTKView?
         private var foregroundObserver: NSObjectProtocol?
         private var memoryObserver: NSObjectProtocol?
@@ -174,38 +155,10 @@ import TrideKitFilamentBridge
         public func draw(in view: MTKView) {
             drawCallbacks += 1
             guard let bridge else { return }
-            let distance = Self.distance(of: view)
-            screenDistance = distance
-            switch distance {
-            case .onScreen:
+            drawFrame(bridge, at: Self.distance(of: view), scene: (view as? PointerMTKView)?.scene, stale: layerShrunk) {
                 unshrink(view)
                 handPace(view, bridge)
-                if Self.draws(renderPolicy, scene: (view as? PointerMTKView)?.scene, bridge) {
-                    if bridge.render() { drewOnce = true }
-                }
-            case .near:
-                // Near draws nothing and keeps everything; a page that never showed a frame (or lost
-                // it to a shrink) draws one, so it slides in with a picture.
-                if layerShrunk || !drewOnce {
-                    unshrink(view)
-                    handPace(view, bridge)
-                    if bridge.render() { drewOnce = true }
-                }
-            case .far:
-                if bridge.hasSurface { bridge.releaseSurface() }
             }
-        }
-
-        /// A view on screen draws what changed (`needsRender`); `.continuous` also every display frame
-        /// while its scene plays, or while temporal anti-aliasing makes still frames differ. A paused
-        /// scene without it would draw the same picture again: it draws on demand. A view without a
-        /// scene (a host driving the bridge) keeps every frame.
-        @MainActor
-        static func draws(_ policy: RenderPolicy, scene: TrideKitScene?, _ bridge: FilamentBridge) -> Bool {
-            if bridge.needsRender { return true }
-            guard policy == .continuous else { return false }
-            guard let scene, !scene.isPlaying else { return true }
-            return bridge.temporalAntiAliasing
         }
 
         /// The draw rate and the screen's refresh rate reach Filament when either changes (a rate
@@ -213,11 +166,7 @@ import TrideKitFilamentBridge
         @MainActor
         private func handPace(_ view: MTKView, _ bridge: FilamentBridge) {
             guard let screen = view.window?.windowScene?.screen else { return }
-            let pace = RenderRate.filamentPace(
-                drawRate: drawRate, screenMaximum: screen.maximumFramesPerSecond, phoneHeldAt60: Self.phoneHeldAt60)
-            if let handedPace, handedPace == pace { return }
-            handedPace = pace
-            bridge.setFrameRate(displayRefreshRate: pace.refreshRate, frameInterval: pace.interval)
+            handPace(screenMaximum: screen.maximumFramesPerSecond, phoneHeldAt60: Self.phoneHeldAt60, bridge)
         }
 
         /// An iPhone app draws at most 60 a second unless its Info.plist opts out.
@@ -225,13 +174,6 @@ import TrideKitFilamentBridge
             UIDevice.current.userInterfaceIdiom == .phone
                 && (Bundle.main.object(forInfoDictionaryKey: "CADisableMinimumFrameDurationOnPhone") as? Bool) != true
         }()
-
-        /// A view out of its window draws nothing: its swap chain and renderer go, the scene stays.
-        @MainActor
-        func leftWindow() {
-            screenDistance = .far
-            if let bridge, bridge.hasSurface { bridge.releaseSurface() }
-        }
 
         /// Am. C on a memory warning: near views give their swap chain and renderer back, far ones
         /// also shrink their layer (its three drawables).
@@ -307,19 +249,9 @@ import TrideKitFilamentBridge
     }
 
     private func loadSceneIfNeeded(_ coordinator: Coordinator, view: MTKView) {
-        guard let bridge = coordinator.bridge, let scene, !coordinator.sceneLoadAttempted else { return }
-        coordinator.sceneLoadAttempted = true
-        do {
-            try scene.load(into: bridge)
-            onLoaded?(bridge)
-            // The host attached the scene in `onLoaded`: its environment says whether the frame has alpha.
-            let transparent = bridge.environmentTransparent
-            view.isOpaque = !transparent
-            view.backgroundColor = transparent ? .clear : nil
-        } catch {
-            TrideLog.error("FilamentMetalView", "scene load failed: \(error.localizedDescription)")
-            onLoadError?(error)
-        }
+        guard let transparent = coordinator.loadScene(scene, onLoaded: onLoaded, onLoadError: onLoadError) else { return }
+        view.isOpaque = !transparent
+        view.backgroundColor = transparent ? .clear : nil
     }
 
     public func updateUIView(_ uiView: MTKView, context: Context) {
@@ -337,38 +269,14 @@ import TrideKitFilamentBridge
         loadSceneIfNeeded(context.coordinator, view: uiView)
     }
 
-    /// The draw rate on the view and the wake rate on the scene's tick loop; a refused value
-    /// keeps the default and is reported once — on the scene's diagnostics when there is one.
+    /// The draw rate on the view and the wake rate on the scene's tick loop (`applyRenderRate`).
     private func applyRenderRate(to view: MTKView, _ coordinator: Coordinator) {
-        let rate = RenderRate.resolve(preferredFPS)
-        if rate.refused, let requested = preferredFPS, !coordinator.refusedRateReported {
-            coordinator.refusedRateReported = true
-            let message = RenderRate.refusalMessage(requested)
-            if let scene {
-                scene.note(TrideKitDiagnostic(kind: .runtime, subject: "preferredFPS", message: message))
-            } else {
-                TrideLog.warning("FilamentMetalView", "\(message)")
-            }
-        }
-        // 60 is the draw rate the view always had.
-        let fps = rate.fps ?? 60
+        let fps = coordinator.applyRenderRate(preferredFPS, scene: scene)
         if view.preferredFramesPerSecond != fps { view.preferredFramesPerSecond = fps }
-        coordinator.drawRate = fps
-        scene?.setWakeRate(rate.fps)
     }
 
-    /// The view's render knobs reach the scene when they change (the scene re-applies its settings on
-    /// the same bridge). A view that never had knobs leaves the ones the host set on the scene.
     private func handRenderOverrides(_ coordinator: Coordinator) {
-        if coordinator.handedRenderOverrides == .none, renderOverrides == nil { return }
-        guard coordinator.handedRenderOverrides != .some(renderOverrides) else { return }
-        coordinator.handedRenderOverrides = .some(renderOverrides)
-        if let scene {
-            scene.setRenderOverrides(renderOverrides)
-        } else if !coordinator.knobsWithoutSceneReported {
-            coordinator.knobsWithoutSceneReported = true
-            TrideLog.warning("FilamentMetalView", "renderOverrides need the view's scene: without one the knobs are ignored")
-        }
+        coordinator.handRenderOverrides(renderOverrides, scene: scene)
     }
 
     public static func dismantleUIView(_ uiView: MTKView, coordinator: Coordinator) {

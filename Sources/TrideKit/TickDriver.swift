@@ -2,9 +2,10 @@
 ///
 /// ## Public API
 /// - `TickDriver` — start/stop display link and invoke a closure with stable `dtMs` each wake;
-///   `preferredRate` — the host's render rate: the link wakes at most that often.
+///   `preferredRate` — the host's render rate: the link wakes at most that often; on macOS
+///   `displaySource` — the view whose display paces the loop.
 /// - `FramePacer` / `TickClock` — the wake rule and the step it hands the core, host-independent
-///   (unit-tested on macOS, where the display link is a stub).
+///   (unit-tested on macOS).
 ///
 /// ## Non-obvious constraints
 /// - Uses main runloop `.common` mode; caps dt at 33ms (two 60Hz frames) after measuring
@@ -16,6 +17,10 @@
 ///   Touches are queued in the core (`pointer`) and resolve on the next wake.
 /// - `nil` = every display frame, exactly as before the render rate existed: the link's
 ///   `preferredFrameRateRange` is left untouched.
+/// - macOS 14+: the link is the scene view's (`NSView.displayLink`, which follows the
+///   view's display and rests while it shows nowhere), else the main screen's until a view comes;
+///   with no screen at all the loop waits for a view and says so once. `FramePacer` gates every wake
+///   on both platforms.
 
 import Foundation
 import QuartzCore
@@ -223,6 +228,120 @@ final class TickDriver {
     }
 }
 
+#elseif os(macOS) && canImport(AppKit)
+
+import AppKit
+
+@MainActor
+final class TickDriver {
+    static let maxFrameMs: Float = TickClock.maxFrameMs
+
+    private let onTick: (Float) -> Void
+    /// `nonisolated(unsafe)` so `deinit` can invalidate it (as on iOS).
+    nonisolated(unsafe) private var displayLink: CADisplayLink?
+    private var clock = TickClock()
+    /// `start()` was called and `stop()` was not.
+    private var running = false
+    /// A loop with no display to tick from was reported (once per process).
+    private static var noDisplayReported = false
+
+    /// The view whose display paces the loop (`NSView.displayLink`); `nil` = the main screen's. A change
+    /// while running moves the loop to the new display at once; the step stays measured from the
+    /// last wake.
+    weak var displaySource: NSView? {
+        didSet {
+            guard running, oldValue !== displaySource else { return }
+            relink()
+        }
+    }
+
+    var preferredRate: Int? { clock.pacer.fps }
+
+    var maxStepMs: Float { clock.maxStepMs }
+
+    init(onTick: @escaping (Float) -> Void) {
+        self.onTick = onTick
+    }
+
+    deinit {
+        guard let link = displayLink else { return }
+        if Thread.isMainThread {
+            link.invalidate()
+        } else {
+            nonisolated(unsafe) let pending = link
+            DispatchQueue.main.async { pending.invalidate() }
+        }
+    }
+
+    func start() {
+        guard !running else { return }
+        running = true
+        relink()
+    }
+
+    func stop() {
+        running = false
+        displayLink?.invalidate()
+        displayLink = nil
+        clock.reset()
+        TrideLog.debug("TickDriver", "display link stopped")
+    }
+
+    func setPreferredRate(_ fps: Int?) {
+        guard fps != clock.pacer.fps else { return }
+        let wasPaced = clock.pacer.fps != nil
+        clock.pacer.setRate(fps)
+        guard let link = displayLink else { return }
+        if let fps {
+            link.preferredFrameRateRange = Self.range(fps)
+        } else if wasPaced {
+            link.preferredFrameRateRange = .default
+        }
+    }
+
+    /// A link from the view's display, else the main screen's; none without either.
+    private func relink() {
+        displayLink?.invalidate()
+        displayLink = nil
+        let proxy = DisplayLinkProxy { [weak self] link in
+            self?.handle(link)
+        }
+        let selector = #selector(DisplayLinkProxy.tick(_:))
+        let link: CADisplayLink
+        if let view = displaySource, view.window != nil {
+            link = view.displayLink(target: proxy, selector: selector)
+        } else if let screen = NSScreen.main {
+            link = screen.displayLink(target: proxy, selector: selector)
+        } else {
+            if !Self.noDisplayReported {
+                Self.noDisplayReported = true
+                TrideLog.warning("TickDriver", "no display to tick from: the scene's loop waits for a view in a window")
+            }
+            return
+        }
+        if let fps = clock.pacer.fps { link.preferredFrameRateRange = Self.range(fps) }
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        TrideLog.debug("TickDriver", "display link started")
+    }
+
+    private static func range(_ fps: Int) -> CAFrameRateRange {
+        let rate = Float(fps)
+        return CAFrameRateRange(minimum: rate, maximum: rate, preferred: rate)
+    }
+
+    private func handle(_ link: CADisplayLink) {
+        guard let dtMs = clock.wake(at: link.timestamp, nominal: link.targetTimestamp - link.timestamp) else { return }
+        onTick(dtMs)
+    }
+
+    private final class DisplayLinkProxy: NSObject {
+        let handler: (CADisplayLink) -> Void
+        init(handler: @escaping (CADisplayLink) -> Void) { self.handler = handler }
+        @objc func tick(_ link: CADisplayLink) { handler(link) }
+    }
+}
+
 #else
 
 @MainActor
@@ -245,11 +364,11 @@ final class TickDriver {
     }
 
     func start() {
-        TrideLog.debug("TickDriver", "TickDriver start ignored on macOS host tests")
+        TrideLog.debug("TickDriver", "TickDriver start ignored: no display link on this platform")
     }
 
     func stop() {
-        TrideLog.debug("TickDriver", "TickDriver stop ignored on macOS host tests")
+        TrideLog.debug("TickDriver", "TickDriver stop ignored: no display link on this platform")
     }
 }
 

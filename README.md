@@ -1,12 +1,12 @@
-# TrideKit for iOS — Tride 0.20.0
+# TrideKit for iOS — Tride 0.21.0
 
-Plays Tride scenes (`.trd`) in an iOS app: the Tride runtime, the Filament renderer and a SwiftUI view on
+Plays Tride scenes (`.trd`) in an iOS or macOS app: the Tride runtime, the Filament renderer and a SwiftUI view on
 top of them. A scene is built in Tride Editor ([tride-editor](https://github.com/trideapp/tride-editor))
 and exported as `.trd`; the app only writes values into it (bindings) and fires triggers — the scene
 decides what to show.
 
 This repository is generated from the Tride source repository: one commit per release, changes are not
-accepted here; questions and bugs: support@tride.ws. Licence — `LICENSE` (Tride Players Licence 1.2); third-party
+accepted here; questions and bugs: support@tride.ws. Licence — `LICENSE` (Tride Players Licence 1.3); third-party
 components and their licences — `THIRD_PARTY_NOTICES.md`; which build this release is — `SNAPSHOT.md`;
 what changed — `CHANGELOG.md`.
 
@@ -22,7 +22,7 @@ what changed — `CHANGELOG.md`.
 ## In your app
 
 1. File → Add Package Dependencies… → `https://github.com/trideapp/tride-ios` → Dependency Rule
-   "Up to Next Major Version" from 0.20.0.
+   "Up to Next Major Version" from 0.21.0.
 2. Add the **TrideKit** product to your app target (it also exposes the runtime's types — `TrideValue`
    and others; a separate **TrideCore** is only for a target that needs no rendering).
 3. In the target's Build Settings: Excluded Architectures → "+" for Any iOS Simulator SDK → `x86_64`
@@ -216,8 +216,10 @@ trigger of the open scene.
 
 - Xcode 26 (tested on 26.3; older versions not tested), a Mac with Apple silicon; iOS 17+, arm64 only:
   iPhone and the simulator on Apple silicon.
-- macOS: only the runtime works on a Mac — `import TrideKit` (or `TrideCore`) gives a scene without a
-  picture; Apple silicon (arm64) only: an Intel or universal ("Any Mac") build does not link.
+- macOS 14+: the same `TrideSceneView` draws in a Mac app (AppKit underneath; the mouse is the
+  scene's pointer: press, drag, release, hover while the scene plays; no wheel or pinch yet). Universal:
+  arm64 and x86_64 both link; Intel and AMD graphics are not tested. Apply `TrideMaterialsMacOS` (not
+  `TrideMaterials`) to a Mac app target that bundles scenes.
 - Other Linker Flags: no `-all_load`, and no `-force_load` of another static Rust library. The Tride
   runtime is a static Rust library with its own copy of the Rust standard library; forcing it into an
   app together with another such library fails on duplicate symbols. Plain linking and `-ObjC` are fine.

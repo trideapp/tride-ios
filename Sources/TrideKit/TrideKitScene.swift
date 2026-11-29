@@ -1,4 +1,4 @@
-/// Orchestrates uniffi `TrideScene` ticks, pointer dispatch, and optional Filament attachment for iOS hosts.
+/// Orchestrates uniffi `TrideScene` ticks, pointer dispatch, and optional Filament attachment for iOS and macOS hosts.
 ///
 /// ## Public API
 /// - `TrideKitScene` — owns Rust scene handle, `PointerDispatcher`, `TickDriver`, and weak `FilamentBridge` hookup.
@@ -84,6 +84,9 @@ import simd
 
 #if canImport(TrideKitFilamentBridge)
 import TrideKitFilamentBridge
+#if os(macOS) && canImport(AppKit)
+import AppKit
+#endif
 
 /// Signpost intervals for Instruments (`tick`, `dispatch`): free unless a trace records them.
 private let signposts = OSSignposter(subsystem: "studio.tride.kit", category: "Performance")
@@ -266,6 +269,15 @@ public final class TrideKitScene {
 
     @ObservationIgnored
     private var tickDriver: TickDriver?
+
+#if os(macOS) && canImport(AppKit)
+    /// macOS: the view whose display paces the tick loop (`TickDriver.displaySource`), set by the
+    /// view showing the scene while it is in a window; `nil` = the main screen's.
+    @ObservationIgnored
+    weak var tickDisplaySource: NSView? {
+        didSet { tickDriver?.displaySource = tickDisplaySource }
+    }
+#endif
 
     /// Which thread ticks this scene: `.background` — TrideKit's preparation queue, the
     /// frame shown one display frame later; `.mainThread` — the main thread, as before 0.19.0.
@@ -857,6 +869,9 @@ public final class TrideKitScene {
             self?.wake(dtMs: dtMs)
         }
         driver.setPreferredRate(wakeRate)
+#if os(macOS) && canImport(AppKit)
+        driver.displaySource = tickDisplaySource
+#endif
         driver.start()
         tickDriver = driver
         isPlaying = true

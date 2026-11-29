@@ -1,4 +1,4 @@
-TRIDE PLAYERS LICENCE 1.2
+TRIDE PLAYERS LICENCE 1.3
 
 Copyright (c) 2026 Tride Labs Ltd. All rights reserved except as granted below.
 
@@ -33,13 +33,17 @@ Definitions
        versions of Your Product included. As far as this licence is concerned, they may also pass
        Your Product on unchanged, with the Players in it.
    (c) Downloading. Build scripts, package manifests and instructions of Your Product, public ones
-       included, may download the Players from where the Licensor publishes them, or tell others
-       to do so.
+       included, may download the Players from where the Licensor publishes them, such as Maven
+       Central, or through a mirror or proxy under (e), or tell others to do so.
    (d) Source repositories. The source repository of Your Product, a public one included, may hold
-       the Players' files, unchanged, as part of Your Product's source, if they stay together with
-       this licence and THIRD_PARTY_NOTICES, the repository says that the Players are under this
-       licence and not under the repository's own, and the repository is not offered as a place to
-       get the Players.
+       the Players' files, changed or not, as part of Your Product's source, if they stay together
+       with this licence and THIRD_PARTY_NOTICES, the repository says that the Players are under
+       this licence and not under the repository's own, and the repository is not offered as a
+       place to get the Players.
+   (e) Mirrors and proxies. A public mirror of a place where the Licensor publishes the Players,
+       and a repository manager or caching proxy that an organisation runs for its own people, may
+       keep unchanged copies of the files the Licensor published there and pass them on to whoever
+       downloads through it.
 2. Duration. The grant in clause 1 is non-exclusive, worldwide, royalty-free and perpetual for every
    release of the Players You have received under this licence, except as set out in clause 8. Later
    releases may come under different terms; the terms of a release You already have never change.
