@@ -1303,7 +1303,21 @@ final class PointerDispatcher {
     /// A view-domain write of a value the view cannot draw — said once per pointer (R-NoSilentDrop).
     private func valueShapeProblem(_ mutation: TrideMutation, _ expected: String) {
         guard unknownPointers.insert(mutation.pointer).inserted else { return }
-        problem(.pointer, mutation.pointer, "\(expected), got \(mutation.valueJson) — ignored")
+        problem(.pointer, mutation.pointer, "\(expected), got \(Self.shown(mutation.typedValue)) — ignored")
+    }
+
+    /// A written value as the problem names it: numbers plain, vectors bracketed, JSON verbatim.
+    static func shown(_ value: TrideTypedValue) -> String {
+        func n(_ v: Double) -> String { v == v.rounded() && abs(v) < 1e15 ? String(Int64(v)) : String(v) }
+        switch value {
+        case .scalar(let v): return n(v)
+        case .vec3(let x, let y, let z): return "[\(n(x)),\(n(y)),\(n(z))]"
+        case .quat(let x, let y, let z, let w): return "[\(n(x)),\(n(y)),\(n(z)),\(n(w))]"
+        case .color(let r, let g, let b, let a): return "[\(n(r)),\(n(g)),\(n(b)),\(n(a))]"
+        case .boolValue(let v): return String(v)
+        case .stringValue(let v): return "\"\(v)\""
+        case .json(let raw): return raw
+        }
     }
     private func warnUnknownPaletteOnce(_ slug: String) {
         guard unknownPaletteWarned.insert(slug).inserted else { return }

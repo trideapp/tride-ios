@@ -1,4 +1,4 @@
-# TrideKit for iOS — Tride 0.21.0
+# TrideKit for iOS — Tride 0.22.0
 
 Plays Tride scenes (`.trd`) in an iOS or macOS app: the Tride runtime, the Filament renderer and a SwiftUI view on
 top of them. A scene is built in Tride Editor ([tride-editor](https://github.com/trideapp/tride-editor))
@@ -22,7 +22,7 @@ what changed — `CHANGELOG.md`.
 ## In your app
 
 1. File → Add Package Dependencies… → `https://github.com/trideapp/tride-ios` → Dependency Rule
-   "Up to Next Major Version" from 0.21.0.
+   "Up to Next Major Version" from 0.22.0.
 2. Add the **TrideKit** product to your app target (it also exposes the runtime's types — `TrideValue`
    and others; a separate **TrideCore** is only for a target that needs no rendering).
 3. In the target's Build Settings: Excluded Architectures → "+" for Any iOS Simulator SDK → `x86_64`
@@ -67,6 +67,7 @@ struct SceneView: View {
             }
             do {
                 let scene = try await TrideKitScene.load(Data(contentsOf: url))  // reads it off the main thread
+                // Subscribe and write the first values here, before play(): the first step takes them.
                 scene.play()
                 self.scene = scene
             } catch {
@@ -80,8 +81,9 @@ struct SceneView: View {
 `TrideSceneView` connects the scene to its renderer itself; `onLoaded` / `onError` arrive outside the
 SwiftUI update, so they may change `@State`. `play()` may be called as soon as the scene exists.
 
-Next: `try scene.setBinding("work_elapsed", .number(value: 42))`, `try scene.trigger("begin")`,
-`scene.subscribeEvents { print($0.name) }` — see [Docs/API.md](Docs/API.md). Which Tride an app carries —
+Next: `scene.subscribeEvents { print($0.name) }`, `try scene.setBinding("work_elapsed", .number(value: 42))`,
+`try scene.trigger("begin")` — in that order before `play()`, so the first step brings the initial events
+and takes the first values (see "Order of calls and the first frame" in [Docs/API.md](Docs/API.md)). Which Tride an app carries —
 `TrideKitScene.buildInfo` (release, commit, `.trd` format); attach it to a bug report.
 
 ## Sound the scene hears

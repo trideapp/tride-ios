@@ -31,10 +31,11 @@ Loading throws `TrideError`:
 |---|---|
 | `play()` / `pause()` / `isPlaying` | the scene's clock (CADisplayLink); a paused scene stands still and costs no GPU. The scene is `@Observable`: a view reading `isPlaying` updates with it |
 | `tickOnce(dtMs:)` | one step by hand — e.g. `tickOnce(dtMs: 0)` while paused, to apply new values |
-| `availableBindings()` | what the scene declares — `TrideKitBinding`: `name`, `kind` (`.number`, `.bool`, `.enum`, `.vec3`, `.quat`, `.color`, `.trigger`, `.image`, `.other`), enum `options`, `computed` (the scene computes it: read, never write) |
+| `availableBindings()` | what the scene declares — `TrideKitBinding`: `name`, `kind` (`.number`, `.bool`, `.enum`, `.string`, `.vec3`, `.quat`, `.color`, `.trigger`, `.image`, `.other`), enum `options`, `computed` (the scene computes it: read, never write) |
 | `getBinding(_:)` | a binding's current value (`TrideValue`); for an image input, its status as `.string` |
 | `validateBindings(_:)` | check that the scene declares the names the app needs (`MissingBindingsError`) |
-| `setBinding(_:_:)` | write a value (`throws`): `.number(value:)`, `.bool(value:)`, `.string(value:)` for an enum. `vec3` / `color` / `quat` cannot be written by the host yet — an error |
+| `setBinding(_:_:)` | write a value (`throws`): `.number(value:)`, `.bool(value:)`, `.string(value:)` for an enum or a text, `.vec3(value:)` for a vector — `[x, y, z]` for a `vec3`, a unit quaternion `[x, y, z, w]` for a `quat`, `[r, g, b]` or `[r, g, b, a]` for a `color` |
+| `inputsJSON()`, `setInputs(json:strict:)` | every input with its limits (`min`, `max`, `maxLength`, `multiline`), default and description, as JSON; a batch of values written at once, with a report of what was refused (`TrideKitInputsReport`) |
 | `trigger(_:)` | fire a trigger (a one-shot signal, `throws`) |
 | `setImage(_:data:)`, `imageLoading(_:)`, `clearImage(_:)`, `imageInput(_:)` | the app's picture in an image input — see "Pictures from the app" (the first three throw for a name that is no image input) |
 | `bindInput(_:to:mapping:)` (`throws`), `unbindInput(_:)`, `boundInputs()` | bind a scroll source to one of the scene's number inputs, let go of it, list the bindings — see "The scene follows a scroll view" |
@@ -42,14 +43,22 @@ Loading throws `TrideError`:
 | `subscribeEvents(_:)` | the scene's events (`TrideKitEvent`: `name`, `payload: [String: TrideValue]`), on the main thread, in the frame that shows what the same step changed |
 | `subscribeStateChanges(_:)` | state transitions per layer (`TrideKitStateChange`) |
 | `subscribeDiagnostics(_:)` | problems the scene runs into (`TrideKitDiagnostic`: `kind` — `evaluation` / `load` / `pointer` / `runtime`, `subject`, `message`), each once, after the tick that met it |
-| `currentState(ofLayer:)`, `layerCount`, `layerName(at:)` | where the state machine is now |
-| `reset()` | back to how the scene loaded — initial states, default values, the glTF pose — plus one zero-time step, so the initial `onEnter` events arrive again. A trigger named `reset` is an ordinary trigger: `trigger("reset")` |
+| `currentState()` | the current state of the last layer (the runtime's main one) |
+| `currentState(ofLayer:)`, `layerCount`, `layerName(at:)` | where each layer of the state machine is now |
+| `reset()` | back to how the scene loaded — initial states, every input at its default (what `setBinding` and `setInputs` wrote included), the glTF pose — plus one zero-time step, so the initial `onEnter` events arrive again. A trigger named `reset` is an ordinary trigger: `trigger("reset")` |
 | `advance(scriptJSON:)` | run a host script (like "Fast-forward" in the editor) and stop at its end: `TrideKitAdvance` — `.completed(ticks:)` or `.stopped(step:reason:ticks:)` (an unreadable script stops at step 0); throws only when the runtime fails |
 | `TrideKitScene.buildInfo` | which Tride the app carries (`TrideKitBuildInfo`: `version`, `commit`, `formatVersion`) — no scene needed; attach it to a bug report |
 
-A written value reaches the scene on the next step. A wrong write changes nothing and throws `TrideError`:
-an unknown name or a wrong kind — `.InvalidBinding`, an unknown trigger — `.InvalidTrigger`. The names an
-app needs are easiest to check once after loading — `validateBindings`.
+A written value reaches the scene on the next step. A wrong write changes nothing and throws `TrideError`;
+the scene never cuts or clamps a value:
+
+| Error | When |
+|---|---|
+| `.InvalidBinding` | an unknown name; a value of the wrong kind; a string that is not one of an enum's `options`; a number outside the input's `min` / `max`; a text longer than the input's `maxLength`, or with a line break in a single-line input; a `quat` that is not a unit quaternion, a vector component that is not finite; a write to a `computed` binding, an image input or an input bound to a scroll source |
+| `.InvalidTrigger` | an unknown trigger, or a name that is not a trigger |
+
+The limits are in `inputsJSON()`. The names an app needs are easiest to check once after loading —
+`validateBindings`.
 
 ### Threads
 
@@ -80,8 +89,48 @@ the next display frame, so scrolling and your animations do not wait for a heavy
 - `tickOnce`, `advance`, `reset`, `pause` and `pick` wait for the frame being prepared, then run as
   before: when they return, the scene and the view agree.
 - `TrideKitScene.defaultTickMode = .mainThread` (before the first scene loads), or a scene's
-  `tickMode`, runs the steps on the main thread as TrideKit did before. The switch is there for this
-  release only.
+  `tickMode`, runs the steps on the main thread as TrideKit did before 0.19.0. It is kept as a way
+  back; a later release removes it and says so in its notes.
+
+## Order of calls and the first frame
+
+```swift
+let scene = try await TrideKitScene.load(data)
+scene.subscribeEvents { event in print(event.name) }   // 1. listen: the initial on-enter events come with the first step
+try scene.setBinding("progress", .number(value: 0.6))  // 2. the first values and triggers
+try scene.trigger("start")
+scene.play()                                            // 3. the first step takes them
+```
+
+- **Nothing steps before `play()`** (or `tickOnce`, `advance`). Loading and giving the scene to
+  `TrideSceneView` do not step it. Subscribe before `play()`: the first step runs the initial states'
+  `onEnter` actions, and their events go to the handlers subscribed by then.
+- **Writes and triggers before the first step wait for it.** That step first enters the scene at rest
+  (initial states, their `onEnter` actions, every input at its default), then takes what the app wrote.
+  So a value the app wrote wins over what an initial state's `onEnter` action writes to the same input,
+  and a property the scene smooths (a Smooth node in its bindings) eases from the scene at rest to the
+  value, as it does when the value comes a frame later and in the editor; a direct binding takes the
+  value at once.
+- **A trigger waits for its transition's exit time.** A trigger fired while the transition it opens
+  still waits for its exit time is not lost: the transition is taken when the clip reaches the exit
+  time, unless the layer has left the state by then. A trigger itself lasts one step.
+- **Triggers fired together run one after another.** Triggers fired before one step run in the
+  order the app fired them, each on its own pass of that step: `trigger("prepare")` then
+  `trigger("sprout")` leads the scene through both transitions, as with a frame between them. A value
+  written between two triggers is seen by the trigger after it; of two triggers out of the same state
+  the one fired first wins; the same trigger fired twice counts twice. Setting a trigger off
+  (`setBinding(name, false)`) takes back its latest fire still waiting.
+
+`tick` across the hosts — the same scene, different units:
+
+| Host | Call | Takes |
+|---|---|---|
+| TrideKit (iOS, macOS), TrideKit for Android | `tickOnce(dtMs:)` / `tickOnce(dtMs)` | the step in milliseconds |
+| `TrideCore` (the runtime under TrideKit) | `tick(dtMs:)` | milliseconds since the previous tick |
+| Tride Web, `TrideScene` | `tick(dtSec)` | seconds since the previous tick, at most 0.1 |
+| `advance` scripts, every host | `deltaMs` | milliseconds |
+
+The scene's logic steps a fixed 60 times a second over the time it is given, whichever the host.
 
 ## `TrideSceneView` — the view
 
@@ -91,7 +140,7 @@ A SwiftUI view that draws the scene with Filament (Metal): `TrideSceneView(scene
 |---|---|
 | `renderPolicy` | `.continuous` — every frame while the view is on screen; `.onDemand` — only frames a scene step changed (saves battery). A view off screen draws nothing either way |
 | `pixelScale` | pixels per point; below the screen's (e.g. 2 on a 3× phone) costs the GPU less |
-| `preferredFPS` | frames drawn a second, e.g. `30` on a slow or hot phone; the scene's logic is woken no more often but still runs 60 steps a second (animations and timings stay the same). `nil` (default) — 60; above the screen's rate — the screen's (above 60 on ProMotion needs `CADisableMinimumFrameDurationOnPhone` in the app's Info.plist); 0 or less — the default and one diagnostic. Change it at any time: the scene is not reloaded |
+| `preferredFPS` | frames drawn a second, e.g. `30` on a slow or hot phone; the scene's logic is woken no more often but still runs 60 steps a second (animations and timings stay the same while the phone keeps that rate, see "Lifecycle"). `nil` (default) — 60; above the screen's rate — the screen's (above 60 on ProMotion needs `CADisableMinimumFrameDurationOnPhone` in the app's Info.plist); 0 or less — the default and one diagnostic. Change it at any time: the scene is not reloaded |
 | `renderOverrides` | render switches over the scene's own settings, see "Render knobs"; `nil` (default) — the scene's settings. Change it at any time: the scene is not reloaded |
 | `handlesTouches` | the view's touches go to the scene's own interactions (default `true`) |
 | `onLoaded` | the scene is on screen |
@@ -115,6 +164,19 @@ All views of an app share one Filament engine, so a second view costs little mem
 A view next to the screen (the neighbouring page of a pager) keeps everything and only stops drawing; a
 view further away gives its drawing surface back and keeps showing its last frame until it comes near
 again. On a memory warning the neighbours give their surfaces back too.
+
+## Lifecycle
+
+- **Scene time is not wall time.** Each display frame hands the scene the time since the last one,
+  counted as at most two frames of the view's rate (33 ms at 60, 67 ms at `preferredFPS` 30). When frames come
+  further apart (a stall, a phone that cannot keep the rate) the scene runs slower than the clock
+  rather than jumping. The first step after `play()` is one display frame long.
+- **In the background** the display link does not fire: a playing scene takes no steps, its clock,
+  timelines and triggers stand still. Back on screen it goes on from where it stood — the time away is
+  not caught up, and a value written meanwhile lands on the first step. Call `pause()` yourself to
+  stop it while it stays on screen.
+- **A scene goes when nothing references it.** Its loop stops and the runtime is released; there is no
+  `close()`.
 
 ## Render knobs
 

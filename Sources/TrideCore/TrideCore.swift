@@ -2463,20 +2463,16 @@ public func FfiConverterTypeEvalDiagnostic_lower(_ value: EvalDiagnostic) -> Rus
 /**
  * Result of [`TrideScene::tick`].
  *
- * Carries the list of dirty JSON-Pointers (RFC 6901) into the glTF
- * document along with the most-recent value at each pointer. iOS
- * hosts iterate `dirty_pointers` and call
- * [`TrideScene::read_property`] to pull the typed value into Filament.
- *
- * `mutations` is a flat list of `(pointer, json-encoded value)` pairs
- * — kept JSON-encoded across the FFI boundary because uniffi cannot
- * represent an arbitrary `serde_json::Value` directly. Hosts that
- * only care about *which* pointers changed read `dirty_pointers`;
- * hosts that want the raw values parse `mutations[i].value_json`.
+ * `mutations` is the flat list of properties this tick changed: each one's JSON Pointer
+ * (RFC 6901) and its value as `typed_value` (numbers, vectors, quaternions and colours without a
+ * JSON round trip; other shapes as `Json { raw }`). Hosts read `mutations[i].pointer` and
+ * `mutations[i].typed_value`.
  */
 public struct TickResult {
     /**
      * JSON Pointers (RFC 6901) of every property mutated by this tick.
+     *
+     * Deprecated since 0.22.0, removed in 0.23.0: use `mutations[i].pointer`.
      */
     public var dirtyPointers: [String]
     /**
@@ -2499,6 +2495,8 @@ public struct TickResult {
     public init(
         /**
          * JSON Pointers (RFC 6901) of every property mutated by this tick.
+         *
+         * Deprecated since 0.22.0, removed in 0.23.0: use `mutations[i].pointer`.
          */dirtyPointers: [String], 
         /**
          * Same mutations carried with their JSON-encoded values.
@@ -7386,10 +7384,10 @@ public struct TrideMutation {
      */
     public var pointer: String
     /**
-     * **Deprecated** — use `typed_value` instead. Kept for backward
-     * compatibility with existing Swift/Kotlin consumers that parse
-     * `JSONDecoder` / `JSONObject` / `JSON.parse`. Will be removed
-     * once all consumers migrate to `typed_value`.
+     * The value JSON-encoded.
+     *
+     * Deprecated since 0.22.0, removed in 0.23.0: use `typed_value` (`Json { raw }` carries the
+     * same text for shapes without a typed variant).
      */
     public var valueJson: String
     /**
@@ -7404,10 +7402,10 @@ public struct TrideMutation {
          * JSON Pointer (RFC 6901) into the glTF document.
          */pointer: String, 
         /**
-         * **Deprecated** — use `typed_value` instead. Kept for backward
-         * compatibility with existing Swift/Kotlin consumers that parse
-         * `JSONDecoder` / `JSONObject` / `JSON.parse`. Will be removed
-         * once all consumers migrate to `typed_value`.
+         * The value JSON-encoded.
+         *
+         * Deprecated since 0.22.0, removed in 0.23.0: use `typed_value` (`Json { raw }` carries the
+         * same text for shapes without a typed variant).
          */valueJson: String, 
         /**
          * Typed payload — avoids JSON serialization overhead (OPT-4).
@@ -14608,6 +14606,9 @@ fileprivate struct FfiConverterDictionaryStringTypeTrideValue: FfiConverterRustB
  * fixture of `tools/fixtures/core-parity/audio-corpus.json` (its synthetic signal fed in its
  * chunk schedule) and return the observation JSON (`{frames, latestFrame, spectrumHash,
  * tableHash, table}`) — or `{"error": "…"}`.
+ *
+ * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * replacement.
  */
 public func audioCorpusObserve(fixtureJson: String) -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -14631,6 +14632,9 @@ public func buildInfo() -> TrideBuildInfo {
  * keysHash, worldHash, samples, mid}` — the manifest loaded and ticked by the runtime, its
  * camera's lanes as loaded and its world matrices as FNV-1a hashes of their bits) — or
  * `{"error": "…"}`.
+ *
+ * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * replacement.
  */
 public func cameraCorpusObserve(fixtureJson: String) -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -14645,6 +14649,9 @@ public func cameraCorpusObserve(fixtureJson: String) -> String {
  * (`{clones, leaves, segments, skipped, contentHash, audio}`; `audio`, the scene's
  * `audio.<input>.<probe>` as `name=<f32 hex bits>`, is absent without a Sound probe) — or
  * `{"error": "…"}`.
+ *
+ * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * replacement.
  */
 public func clonerCorpusObserve(fixtureJson: String) -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -14657,6 +14664,9 @@ public func clonerCorpusObserve(fixtureJson: String) -> String {
  * Cross-runtime parity probe for deformers, used only by the corpus tests: observe one fixture of
  * `tools/fixtures/core-parity/deformers-corpus.json` and return the observation JSON (`{nodes}` —
  * every bent node's streams hashed bit for bit) — or `{"error": "…"}`.
+ *
+ * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * replacement.
  */
 public func deformersCorpusObserve(fixtureJson: String) -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -14685,6 +14695,9 @@ public func eulerToQuat(euler: [Double], order: String) -> [Double] {
  * fixture of `tools/fixtures/core-parity/inputs-corpus.json` and return its observations as a
  * JSON array (one per step: the snapshot, the report, a write's answer, the state after a tick)
  * — or `{"error": "…"}`.
+ *
+ * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * replacement.
  */
 public func inputsCorpusObserve(fixtureJson: String) -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -14699,6 +14712,9 @@ public func inputsCorpusObserve(fixtureJson: String) -> String {
  * observation JSON (`{modules, segments, frames, vertexCount, indexCount,
  * topology, contentHash}`) — or `{"error": "…"}`. Swift/Kotlin corpus tests
  * compare it byte-for-byte with the Rust-recorded `expected` block.
+ *
+ * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * replacement.
  */
 public func lsystemCorpusObserve(fixtureJson: String) -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -14734,6 +14750,9 @@ public func materialPackageInfo(bytes: Data) -> TrideMaterialPackageInfo? {
  * Cross-runtime parity probe of node-material records, used only by the corpus tests: load one
  * fixture of `tools/fixtures/core-parity/material-record-corpus.json` and return its probes as a
  * JSON array (package named, problem, table, values hash, graph key) — or `{"error": "…"}`.
+ *
+ * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * replacement.
  */
 public func materialRecordCorpusObserve(fixtureJson: String) -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -14746,6 +14765,9 @@ public func materialRecordCorpusObserve(fixtureJson: String) -> String {
  * Cross-runtime parity probe for the looping 4D noise: observe one
  * fixture of `tools/fixtures/core-parity/noise-corpus.json` and return the observation JSON
  * (`{samples, contentHash, loopExact, minBits, maxBits, headBits}`) — or `{"error": "…"}`.
+ *
+ * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * replacement.
  */
 public func noiseCorpusObserve(fixtureJson: String) -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -14758,6 +14780,9 @@ public func noiseCorpusObserve(fixtureJson: String) -> String {
  * Cross-runtime parity probe for the noise palette, used only by the corpus tests: observe one
  * fixture of `tools/fixtures/core-parity/noise-palette-corpus.json` and return the observation
  * JSON (`{samples, contentHash, loopExact, minBits, maxBits, headBits}`) — or `{"error": "…"}`.
+ *
+ * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * replacement.
  */
 public func noisePaletteCorpusObserve(fixtureJson: String) -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -14800,6 +14825,9 @@ public func quatToEuler(q: [Double], order: String) -> [Double] {
  * fixture of `tools/fixtures/core-parity/tags-corpus.json` and return the observation JSON
  * (`{nodes, contentHash?, turned}` — every turned node's quaternion as `f32` hex bits, the
  * clones' instance hash after the turn pass) — or `{"error": "…"}`.
+ *
+ * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * replacement.
  */
 public func tagsCorpusObserve(fixtureJson: String) -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -14827,6 +14855,9 @@ public func takeCoreNotices() -> [String] {
  * `fixture.fonts` entry, same order) and return its observations as a JSON array (each text's
  * layout and each Extrude's solid as hashes, the `text.<input>` events, `missingGlyphs`) — or
  * `{"error": "…"}`.
+ *
+ * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * replacement.
  */
 public func textCorpusObserve(fixtureJson: String, fonts: [Data]) -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -14841,6 +14872,9 @@ public func textCorpusObserve(fixtureJson: String, fonts: [Data]) -> String {
  * `tools/fixtures/core-parity/timeline-corpus.json` and return the observation JSON
  * (`{samplesHash, tangentsHash, values, mid}` — the channel's samples and resolved handles as
  * FNV-1a hashes of their `f64` bits) — or `{"error": "…"}`.
+ *
+ * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * replacement.
  */
 public func timelineCorpusObserve(fixtureJson: String) -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -14877,28 +14911,28 @@ private var initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_audio_corpus_observe() != 26469) {
+    if (uniffi_tride_ffi_checksum_func_audio_corpus_observe() != 62224) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_func_build_info() != 23486) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_camera_corpus_observe() != 47899) {
+    if (uniffi_tride_ffi_checksum_func_camera_corpus_observe() != 36241) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_cloner_corpus_observe() != 44008) {
+    if (uniffi_tride_ffi_checksum_func_cloner_corpus_observe() != 21259) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_deformers_corpus_observe() != 1755) {
+    if (uniffi_tride_ffi_checksum_func_deformers_corpus_observe() != 22991) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_func_euler_to_quat() != 25503) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_inputs_corpus_observe() != 63565) {
+    if (uniffi_tride_ffi_checksum_func_inputs_corpus_observe() != 63285) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_lsystem_corpus_observe() != 20601) {
+    if (uniffi_tride_ffi_checksum_func_lsystem_corpus_observe() != 411) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_func_material_object_seed() != 29860) {
@@ -14907,13 +14941,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_func_material_package_info() != 28650) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_material_record_corpus_observe() != 12582) {
+    if (uniffi_tride_ffi_checksum_func_material_record_corpus_observe() != 58553) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_noise_corpus_observe() != 12709) {
+    if (uniffi_tride_ffi_checksum_func_noise_corpus_observe() != 22356) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_noise_palette_corpus_observe() != 9396) {
+    if (uniffi_tride_ffi_checksum_func_noise_palette_corpus_observe() != 2123) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_func_pixelation_grid() != 34165) {
@@ -14922,16 +14956,16 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_func_quat_to_euler() != 49064) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_tags_corpus_observe() != 55602) {
+    if (uniffi_tride_ffi_checksum_func_tags_corpus_observe() != 34144) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_func_take_core_notices() != 50196) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_text_corpus_observe() != 1738) {
+    if (uniffi_tride_ffi_checksum_func_text_corpus_observe() != 58818) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_timeline_corpus_observe() != 7783) {
+    if (uniffi_tride_ffi_checksum_func_timeline_corpus_observe() != 55639) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_func_tone_curve() != 5998) {

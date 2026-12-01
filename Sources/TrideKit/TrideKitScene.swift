@@ -12,7 +12,7 @@
 /// - `advance(scriptJSON:)` — replay a host script in one call and show its final state: open a
 ///   scene "at minute 25" of its timer.
 /// - `tickMode` / `defaultTickMode` (`TrideKitTickMode`) — the steps on the preparation queue (the
-///   default) or on the main thread (the old mode, kept for one release).
+///   default) or on the main thread (the old mode, kept as a way back until a later release removes it).
 /// - Sound the scene hears (`TrideKitScene+Audio`): `attachAudioTrack(url:input:loop:)`,
 ///   `attachAudioPlayer(_:input:)`, `attachAudioEngine(_:node:input:)`, `detachAudio(input:)`,
 ///   `audioInputs`.
@@ -48,7 +48,10 @@
 ///   bridge (the frame that shows them), in the order the runtime produced them; `currentState()`
 ///   stays the LAST layer's state, as the last finished tick left it. `tickOnce`, `advance`,
 ///   `reset`, `pause`, `pick`, `attachBridge` and new render knobs apply the frame in flight first
-///   (`settleFrame`). `tickMode` `.mainThread` is the old path, for one release. Subscribe before `attachBridge` / `play()` to see the initial `onEnter` events.
+///   (`settleFrame`). `tickMode` `.mainThread` is the old path, kept as a way back until a later release removes it. Subscribe before `play()` to see the initial `onEnter` events.
+/// - The zero-time step attaching runs (the view's first frame, whole) and the one new render knobs run
+///   are TrideKit's, not the host's: their signals wait and reach the handlers ahead of the next step's
+///   (`play()`'s first, `tickOnce`, `advance`), never inside the call that attached (a SwiftUI view update).
 /// - Ticks are changed-only: a value holds until the core writes it again. Ticks before
 ///   `attachBridge` reach no renderer, so attaching asks the core for a full frame first. After
 ///   `reset()` the core's frame is whole: an animated render setting it does not carry goes back
@@ -237,6 +240,12 @@ public final class TrideKitScene {
 
     /// Scene signals of the running tick, drained after dispatch.
     private let signals = SceneSignalInbox()
+    /// Signals of the zero-time steps TrideKit runs itself to hand the view the whole frame (a view
+    /// attached, render knobs re-applied) — handed out ahead of the next step's, not inside the call
+    /// that attached (a SwiftUI view update): the initial `onEnter` events reach the handlers
+    /// subscribed before `play()`, as the first step's.
+    @ObservationIgnored
+    private var heldSignals: [SceneSignal] = []
     @ObservationIgnored
     private var eventHandlers: [(id: UInt64, handler: @MainActor (TrideKitEvent) -> Void)] = []
     @ObservationIgnored
@@ -296,8 +305,8 @@ public final class TrideKitScene {
     }
 
     /// The tick mode of every scene made from now on: `.background` by default. One line takes an
-    /// app back to the main-thread tick for this release — `TrideKitScene.defaultTickMode =
-    /// .mainThread` before the first scene loads; the switch goes in 0.20.0.
+    /// app back to the main-thread tick — `TrideKitScene.defaultTickMode = .mainThread` before the
+    /// first scene loads; the switch stays until a later release removes it and says so in its notes.
     public static var defaultTickMode: TrideKitTickMode = .background
 
     /// The frame the preparation queue is making; at most one per scene.
@@ -851,10 +860,10 @@ public final class TrideKitScene {
     }
 
     /// Start the CADisplayLink tick loop. Idempotent — re-calling while
-    /// already playing is a no-op. The first frame's `dt` is clamped at
-    /// 16.67 ms to avoid a freshly-started loop emitting a giant first
-    /// step, and the runtime is told its loop resumes (the scroll speed is
-    /// measured afresh).
+    /// already playing is a no-op. The first wake steps by the display link's nominal frame
+    /// duration (one display frame), so a freshly-started loop never emits a giant first step;
+    /// later wakes step by the time since the last, at most two frames of the render rate. The
+    /// runtime is told its loop resumes (the scroll speed is measured afresh).
     public func play() {
         TrideKitThreadRule.requireMain()
         guard !isPlaying else { return }
@@ -916,6 +925,8 @@ public final class TrideKitScene {
     public func reset() throws {
         TrideKitThreadRule.requireMain()
         settleFrame()
+        // Signals from before the reset are of a scene that is gone: reset's step enters it afresh.
+        heldSignals.removeAll()
         try trideScene.reset()
         // The core hands out its whole frame after a reset: what it no longer animates goes back to
         // the scene's own value.
@@ -1038,13 +1049,14 @@ public final class TrideKitScene {
 
     /// A zero-time step after the core was asked for its whole frame: every value handed out before
     /// reaches the bridge again (a new bridge, or render settings re-applied over the animated ones).
+    /// The step is TrideKit's own, not the host's: its signals wait for the next step (`heldSignals`).
     private func handOutWholeFrame() {
         do {
             try trideScene.requestFullFrame()
         } catch {
             note(TrideKitDiagnostic(kind: .runtime, subject: "requestFullFrame", message: error.localizedDescription))
         }
-        applyCurrentState()
+        tickAndDispatch(dtMs: 0, holdSignals: true)
     }
 
     /// The attached bridge was handed render settings (it no longer draws what a new view draws).
@@ -1101,7 +1113,8 @@ public final class TrideKitScene {
     /// load before the renderer is on screen.
     ///
     /// `complete`: the core hands out its whole frame (after a reset) — see `PointerDispatcher`.
-    private func tickAndDispatch(dtMs: Float, complete: Bool = false) {
+    /// `holdSignals`: the step's signals wait for the next step's delivery (`heldSignals`).
+    private func tickAndDispatch(dtMs: Float, complete: Bool = false, holdSignals: Bool = false) {
         tickCount += 1
         // The trunks the previous tick re-evaluated get their meshes now (PointerDispatcher).
         if let bridge, dispatcher.flushDeferredTrunks(into: bridge) { bridge.setNeedsRender() }
@@ -1136,6 +1149,11 @@ public final class TrideKitScene {
         }
         // A paused scene (a single `tickOnce`) has no next tick to wait for.
         if !isPlaying, let bridge, dispatcher.flushDeferredTrunks(into: bridge) { bridge.setNeedsRender() }
+        if holdSignals {
+            heldSignals += signals.drain()
+            deliverDiagnostics()
+            return
+        }
         // After the tick's mutations reached the bridge — the host reacts this frame.
         deliverSignals()
     }
@@ -1292,7 +1310,9 @@ public final class TrideKitScene {
     /// snapshots, so a handler may unsubscribe (itself or others) while being called.
     private func deliverSignals(_ raised: [SceneSignal]? = nil) {
         deliverDiagnostics()
-        for signal in raised ?? signals.drain() {
+        let held = heldSignals
+        heldSignals.removeAll()
+        for signal in held + (raised ?? signals.drain()) {
             switch signal {
             case .event(let event):
                 for entry in eventHandlers { entry.handler(event) }

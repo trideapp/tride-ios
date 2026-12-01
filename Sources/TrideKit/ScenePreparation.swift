@@ -4,7 +4,7 @@
 ///
 /// ## Public API
 /// - `TrideKitTickMode` — `.background` (the default: the tick on TrideKit's queue) or `.mainThread`
-///   (the tick on the main thread in the same wake, as before 0.19.0 — kept for one release).
+///   (the tick on the main thread in the same wake, as before 0.19.0 — kept as a way back until a later release removes it).
 ///
 /// ## Internal API
 /// - `ScenePreparation.queue` — the one serial queue (QoS `.userInteractive`) every scene of the
@@ -40,8 +40,8 @@ public enum TrideKitTickMode: Sendable, Equatable {
     /// The tick and the core reads on TrideKit's preparation queue; the frame reaches the view one
     /// display frame after the wake that queued it. The default.
     case background
-    /// The tick on the main thread, shown in the same wake — TrideKit before 0.19.0. Kept for one
-    /// release as a way back (`TrideKitScene.defaultTickMode`); it goes in 0.20.0.
+    /// The tick on the main thread, shown in the same wake — TrideKit before 0.19.0. Kept as a way
+    /// back (`TrideKitScene.defaultTickMode`); a later release removes it and says so in its notes.
     case mainThread
 }
 
