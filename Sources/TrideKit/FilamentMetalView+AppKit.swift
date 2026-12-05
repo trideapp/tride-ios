@@ -9,7 +9,7 @@
 ///
 /// ## Non-obvious constraints
 /// - Frames come from the view's own display link (`NSView.displayLink`, macOS 14+), gated to the
-///   draw rate by `FramePacer` (60 by default, as on iOS); the scene's tick loop takes the same view's
+///   draw rate by `DrawPacer` (60 by default, as on iOS); the scene's tick loop takes the same view's
 ///   display (`TrideKitScene.tickDisplaySource`).
 /// - On screen = in a window that is not occluded, of an app not hidden, the view not hidden and its
 ///   frame within the window; otherwise near (draws nothing, keeps its swap chain and renderer).
@@ -85,12 +85,13 @@ import TrideKitFilamentBridge
             for observer in observers { NotificationCenter.default.removeObserver(observer) }
         }
 
-        /// One display frame of the view's link (already gated to the draw rate).
+        /// One display frame of the view's link (already gated to the draw rate), `lateVsyncs` display
+        /// periods after the vsync it was due on.
         @MainActor
-        func draw(_ view: SceneMetalNSView) {
+        func draw(_ view: SceneMetalNSView, lateVsyncs: Int = 0) {
             drawCallbacks += 1
             guard let bridge else { return }
-            drawFrame(bridge, at: view.screenDistance, scene: view.scene, stale: false) {
+            drawFrame(bridge, at: view.screenDistance, scene: view.scene, stale: false, lateVsyncs: lateVsyncs) {
                 let screen = view.window?.screen ?? NSScreen.main
                 handPace(screenMaximum: screen?.maximumFramesPerSecond ?? 60, phoneHeldAt60: false, bridge)
             }
@@ -182,7 +183,7 @@ final class SceneMetalNSView: NSView {
         didSet { if oldValue != pixelScale { updateDrawable() } }
     }
 
-    /// Frames a second the link draws (`FramePacer`); 60 unless the view's `preferredFPS` says else.
+    /// Frames a second the link draws (`DrawPacer`); 60 unless the view's `preferredFPS` says else.
     var drawRate = 60 {
         didSet {
             guard oldValue != drawRate else { return }
@@ -192,7 +193,7 @@ final class SceneMetalNSView: NSView {
         }
     }
 
-    private var drawPacer = FramePacer(fps: 60)
+    private var drawPacer = DrawPacer(fps: 60)
     private var drawLink: CADisplayLink?
     private var occlusionObserver: NSObjectProtocol?
     private var trackingArea: NSTrackingArea?
@@ -311,8 +312,9 @@ final class SceneMetalNSView: NSView {
     }
 
     @objc private func displayFrame(_ link: CADisplayLink) {
-        guard drawPacer.admit(link.timestamp) else { return }
-        coordinator?.draw(self)
+        let displayHz = coordinator?.displayRefreshRate ?? 60
+        guard drawPacer.admit(link.timestamp, linkPeriod: link.targetTimestamp - link.timestamp, displayHz: displayHz) else { return }
+        coordinator?.draw(self, lateVsyncs: drawPacer.lateVsyncs)
     }
 
     // MARK: Mouse

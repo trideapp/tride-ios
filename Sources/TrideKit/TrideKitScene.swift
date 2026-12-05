@@ -29,9 +29,11 @@
 /// - `scroll(offset:extent:sceneTop:sceneHeight:)` / `dragAxes()` — the app's scroll view, for the
 ///   inputs bound to a scroll source; the app calls it, nothing observes a view yet.
 /// - `setRenderOverrides(_:)` / `renderOverrides` / `sceneRenderSettings` — the host's render knobs
-///   (`TrideRenderOverrides`: MSAA both ways; bloom, shadows, depth of field off) over the scene's
+///   (`TrideRenderOverrides`: MSAA and dynamic resolution both ways; bloom, shadows, depth of field off) over the scene's
 ///   render settings, the knobs set, and the settings the scene's designer chose. Cleared over a
 ///   scene without render settings, the view draws as a new one (`restoreInitialRenderSettings`).
+/// - `frameStats()` — whether the view showing the scene keeps up (`TrideFrameStats`): frames drawn and
+///   dropped by the GPU, vsyncs the main thread missed, late background steps, GPU time, dynamic resolution scale.
 /// - `moduleInstanceCounts()` — per generator, the clones the core evaluated and the bridge draws
 ///   (test / debug introspection, `TrideModuleInstanceCount`); `renderSettingsDictionary()` — the
 ///   render settings as the bridge takes them, knobs applied (test hosts try variants).
@@ -435,7 +437,10 @@ public final class TrideKitScene {
     /// the phone runs hot. Every `nil` field keeps the scene's value; `nil` (or no field set) returns
     /// to the scene's settings exactly. Bloom, shadows and depth of field only switch off (`true`
     /// keeps the scene's); MSAA goes both ways, with 2, 4 or 8 samples (another count keeps the
-    /// scene's, with one warning). Takes effect from the next frame on the same view, the scene's
+    /// scene's, with one warning). Dynamic resolution goes both ways too
+    /// (`TrideDynamicResolutionOverride`: Filament draws the scene at fewer pixels while the GPU is
+    /// behind; scales clamped as Filament does, minScale 1/1024…2, maxScale minScale…2, each clamp said
+    /// once; `temporalEffects: false` switches it off whatever this says). Takes effect from the next frame on the same view, the scene's
     /// state and animations untouched; the knobs are not saved to the file. Before the scene is
     /// shown they wait for its view.
     public func setRenderOverrides(_ overrides: TrideRenderOverrides?) {
@@ -583,6 +588,8 @@ public final class TrideKitScene {
                 message: "the scene is already shown in another view — one view shows one scene, so that view stops following it; give each view its own TrideKitScene"))
         }
         self.bridge = bridge
+        // The frame statistics are this scene's in this view: from zero, whatever the view counted before.
+        bridge.resetFrameCounts()
         // The pixelation pass lays its blocks where the core's grid says.
         bridge.pixelationGridSource = Self.corePixelationGrid
         // The default camera stands where the core frames the scene for the view's aspect.
@@ -1085,6 +1092,14 @@ public final class TrideKitScene {
         }
         bridge.applyRenderSettings(RenderSettingsDictionary.make(settings))
         bridgeTookRenderSettings = true
+        // Dynamic resolution the host turned on needs Filament's frame times: said once if none come.
+        if renderOverrides?.dynamicResolution?.enabled == true, settings.dynamicResolution.enabled {
+            bridge.watchFrameTime { [weak self] in
+                self?.note(TrideKitDiagnostic(
+                    kind: .runtime, subject: "dynamicResolution",
+                    message: "dynamic resolution is on, but this GPU backend (Metal) times no frame: Filament keeps the full resolution"))
+            }
+        }
         TrideLog.debug("TrideKitScene", "renderSettings applied (knobs \(self.renderOverrides == nil ? "none" : "set")): aa=\(RenderSettingsDictionary.antiAliasing(settings.antiAliasing)) toneMapping=\(RenderSettingsDictionary.toneMapping(settings.toneMapping.operator)) exposure=\(settings.toneMapping.exposure) msaa=\(settings.msaa.enabled)/\(settings.msaa.sampleCount) shadows=\(settings.shadowingEnabled) dof=\(settings.depthOfField.enabled) bloom=\(settings.bloom.enabled) ssao=\(settings.ssao.enabled) ssr=\(settings.screenSpaceReflections.enabled)"
         )
     }
@@ -1173,6 +1188,7 @@ public final class TrideKitScene {
         if let frame = inFlight {
             guard frame.isDone else {
                 preparation.unfinished += 1
+                bridge?.countStepLate()
                 carriedMs += dtMs
                 return
             }
@@ -1271,6 +1287,35 @@ public final class TrideKitScene {
             "queueTickMs": ms(preparation.tickNs), "queuePullMs": ms(preparation.pullNs),
             "applyMs": ms(preparation.applyNs), "settleWaitMs": ms(preparation.settleWaitNs),
         ]
+    }
+
+    /// The frames of the view the scene is shown in, counted since that view took the scene: drawn,
+    /// skipped by Filament because the GPU was behind, display periods the main thread came late by,
+    /// wakes the background step was not ready for, the GPU time of the last frame Filament timed and
+    /// the dynamic resolution scale. `nil` while no view shows the scene (its view went). The counters
+    /// only grow: take the difference of two reads over the window you want, and lower quality
+    /// (`pixelScale`, `preferredFPS`, render knobs) when `framesDroppedByGpu` (the GPU is behind) or
+    /// `vsyncsMissed` (the main thread is) grow, or turn on dynamic resolution and let Filament do it.
+    /// Not on `gpuMillis`: the GPU's clock follows the load, so the time falls when the GPU speeds up,
+    /// and with several views on the screen the one drawn second counts its neighbour's work too (do
+    /// not add the views' numbers). Dynamic resolution reads the same time: use it on a screen with one
+    /// playing scene, the others paused.
+    public func frameStats() -> TrideFrameStats? {
+        TrideKitThreadRule.requireMain()
+        guard let bridge, !bridge.isDisposed else { return nil }
+        let counts = bridge.frameCounts
+        let scale = bridge.lastDynamicResolutionScale
+        let refresh = bridge.displayRefreshRate > 0 ? bridge.displayRefreshRate : 60
+        return TrideFrameStats(
+            framesDrawn: Int(counts.framesDrawn),
+            framesDroppedByGpu: Int(counts.framesDroppedByGpu),
+            vsyncsMissed: Int(counts.vsyncsMissed),
+            stepsLate: Int(counts.stepsLate),
+            gpuMillis: bridge.lastGpuFrameMilliseconds?.doubleValue,
+            targetFrameMillis: 1000 * Double(bridge.frameInterval) / refresh,
+            resolutionScaleX: Float(scale.width),
+            resolutionScaleY: Float(scale.height)
+        )
     }
 
     /// Queue a problem for `subscribeDiagnostics` and log it — each `(kind, subject, message)` once per

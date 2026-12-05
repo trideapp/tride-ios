@@ -12,6 +12,8 @@
 ///   the shrunk layer and `MTKView` (iOS); the display link, window occlusion and the mouse (macOS).
 /// - The scene is handed to the bridge once per view (`sceneLoadAttempted`), loaded or failed.
 /// - A refused `preferredFPS` and knobs without a scene are each reported once per view.
+/// - Both platforms draw from the view's own display link through `DrawPacer`: a due frame hands the
+///   bridge the display periods its wake came late by (the scene's frame statistics).
 
 #if (os(iOS) || os(macOS)) && canImport(SwiftUI) && canImport(TrideKitFilamentBridge)
 
@@ -59,20 +61,23 @@ import TrideKitFilamentBridge
 
     /// One display frame at `distance`: on screen it draws what `draws` allows; near it draws only
     /// a view that has no picture yet (or a `stale` one, a shrunk layer); far it gives the swap chain
-    /// and renderer back. `prepare` runs before a frame is drawn (the pace, a layer to restore).
+    /// and renderer back. `prepare` runs before a frame is drawn (the pace, a layer to restore). A due
+    /// frame counts the display periods its wake came late by (`lateVsyncs`, the scene's `vsyncsMissed`).
     @MainActor
     func drawFrame(_ bridge: FilamentBridge, at distance: ScreenDistance, scene: TrideKitScene?, stale: Bool,
-                   prepare: () -> Void) {
+                   lateVsyncs: Int = 0, prepare: () -> Void) {
         screenDistance = distance
         switch distance {
         case .onScreen:
             prepare()
             if Self.draws(renderPolicy, scene: scene, bridge) {
+                bridge.countFrameDue(lateVsyncs: lateVsyncs)
                 if bridge.render() { drewOnce = true }
             }
         case .near:
             if stale || !drewOnce {
                 prepare()
+                bridge.countFrameDue(lateVsyncs: lateVsyncs)
                 if bridge.render() { drewOnce = true }
             }
         case .far:
@@ -89,6 +94,9 @@ import TrideKitFilamentBridge
         handedPace = pace
         bridge.setFrameRate(displayRefreshRate: pace.refreshRate, frameInterval: pace.interval)
     }
+
+    /// The display's refresh rate the view's late vsyncs count in: the one handed to Filament (60 until then).
+    var displayRefreshRate: Double { handedPace?.refreshRate ?? 60 }
 
     /// A view out of its window draws nothing: its swap chain and renderer go, the scene stays.
     @MainActor

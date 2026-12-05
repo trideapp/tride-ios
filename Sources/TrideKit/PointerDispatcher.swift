@@ -999,12 +999,15 @@ final class PointerDispatcher {
         "hasTransmission", "hasTextureTransforms", "hasTransmissionTexture", "hasSheenColorTexture",
         "hasSheenRoughnessTexture", "hasVolumeThicknessTexture", "hasSheen", "hasIor", "hasVolume",
         "hasDispersion", "hasSpecular", "hasSpecularTexture", "hasSpecularColorTexture",
+        "hasRetroreflection", "hasRetroreflectionTexture", "hasIridescenceTexture", "hasIridescenceThicknessTexture", "hasIridescence",
+        "hasAnisotropyTexture", "hasAnisotropy", "hasDiffuseTransmissionTexture", "hasDiffuseTransmissionColorTexture", "hasDiffuseTransmission",
     ]
     /// The key fields that are UV sets.
     private static let keySets: Set<String> = [
         "metallicRoughnessUv", "baseColorUv", "clearCoatUv", "clearCoatRoughnessUv", "clearCoatNormalUv",
         "emissiveUv", "aoUv", "normalUv", "transmissionUv", "sheenColorUv", "sheenRoughnessUv",
         "volumeThicknessUv", "specularTextureUv", "specularColorTextureUv",
+        "retroreflectionUv", "iridescenceUv", "iridescenceThicknessUv", "anisotropyUv", "diffuseTransmissionUv", "diffuseTransmissionColorUv",
     ]
 
     /// The key a `gltf/materialKey` value names: a JSON object of the FFI key's fields (the core's
@@ -1055,7 +1058,13 @@ final class PointerDispatcher {
             volumeThicknessUv: u("volumeThicknessUv"), hasSheen: f("hasSheen"), hasIor: f("hasIor"),
             hasVolume: f("hasVolume"), hasDispersion: f("hasDispersion"), hasSpecular: f("hasSpecular"),
             hasSpecularTexture: f("hasSpecularTexture"), hasSpecularColorTexture: f("hasSpecularColorTexture"),
-            specularTextureUv: u("specularTextureUv"), specularColorTextureUv: u("specularColorTextureUv"))
+            specularTextureUv: u("specularTextureUv"), specularColorTextureUv: u("specularColorTextureUv"),
+            hasRetroreflection: f("hasRetroreflection"), hasRetroreflectionTexture: f("hasRetroreflectionTexture"), retroreflectionUv: u("retroreflectionUv"),
+            hasIridescenceTexture: f("hasIridescenceTexture"), iridescenceUv: u("iridescenceUv"), hasIridescenceThicknessTexture: f("hasIridescenceThicknessTexture"),
+            iridescenceThicknessUv: u("iridescenceThicknessUv"), hasIridescence: f("hasIridescence"), anisotropyUv: u("anisotropyUv"),
+            hasAnisotropyTexture: f("hasAnisotropyTexture"), diffuseTransmissionUv: u("diffuseTransmissionUv"), hasAnisotropy: f("hasAnisotropy"),
+            diffuseTransmissionColorUv: u("diffuseTransmissionColorUv"), hasDiffuseTransmissionTexture: f("hasDiffuseTransmissionTexture"), hasDiffuseTransmissionColorTexture: f("hasDiffuseTransmissionColorTexture"),
+            hasDiffuseTransmission: f("hasDiffuseTransmission"))
     }
 
     /// gltfio's `MaterialKey` field names (`FilamentBridge` builds the C++ key from them).
@@ -1081,6 +1090,22 @@ final class PointerDispatcher {
             "hasVolume": k.hasVolume, "hasDispersion": k.hasDispersion, "hasSpecular": k.hasSpecular,
             "hasSpecularTexture": k.hasSpecularTexture, "hasSpecularColorTexture": k.hasSpecularColorTexture,
             "specularTextureUV": k.specularTextureUv, "specularColorTextureUV": k.specularColorTextureUv,
+            "hasRetroreflection": k.hasRetroreflection,
+            "hasRetroreflectionTexture": k.hasRetroreflectionTexture,
+            "retroreflectionUV": k.retroreflectionUv,
+            "hasIridescenceTexture": k.hasIridescenceTexture,
+            "iridescenceUV": k.iridescenceUv,
+            "hasIridescenceThicknessTexture": k.hasIridescenceThicknessTexture,
+            "iridescenceThicknessUV": k.iridescenceThicknessUv,
+            "hasIridescence": k.hasIridescence,
+            "anisotropyUV": k.anisotropyUv,
+            "hasAnisotropyTexture": k.hasAnisotropyTexture,
+            "diffuseTransmissionUV": k.diffuseTransmissionUv,
+            "hasAnisotropy": k.hasAnisotropy,
+            "diffuseTransmissionColorUV": k.diffuseTransmissionColorUv,
+            "hasDiffuseTransmissionTexture": k.hasDiffuseTransmissionTexture,
+            "hasDiffuseTransmissionColorTexture": k.hasDiffuseTransmissionColorTexture,
+            "hasDiffuseTransmission": k.hasDiffuseTransmission,
         ]
     }
 

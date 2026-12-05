@@ -11,7 +11,7 @@
 ///   either, unless its temporal anti-aliasing is on (`Coordinator.draws`).
 /// - `pixelScale` — drawable pixels per point (`nil` = the screen's): a soft scene at 2× on a 3× phone
 ///   draws 44 % of the pixels, the compositor scales it up.
-/// - `preferredFPS` — how many times a second the view draws and wakes `scene`'s tick loop;
+/// - `preferredFPS` — how many times a second the view's own display link draws and wakes `scene`'s tick loop;
 ///   `nil` = today's 60 draws and a tick every display frame. Changes live, nothing is recreated.
 ///   Filament hears it with the screen's refresh rate (`RenderRate.filamentPace`): its dynamic
 ///   resolution aims at the view's real frame time.
@@ -21,7 +21,9 @@
 ///   through reaches the scene's ticks with it); `handlesTouches` gives it the view's finger too.
 ///
 /// ## Non-obvious constraints
-/// - Rendering stays on the main-thread MetalKit delegate path. The rules both platforms share (load,
+/// - Rendering stays on the main thread, driven by the view's own display link (MTKView's timer is paused):
+///   the window screen's link, resting while the window scene is in the background; no `UIApplication.shared`,
+///   so the view builds in app extensions too. The rules both platforms share (load,
 ///   rate, knobs, pace, the frame by distance) are `SceneViewCoordinator`'s; UIKit's pieces stay here.
 /// - One view loads one scene: another scene needs a new view identity (`.id(…)`).
 /// - `.onDemand` suits scenes without temporal effects (no TAA): a paused or off-screen scene then
@@ -152,10 +154,16 @@ import TrideKitFilamentBridge
             bridge?.resize(size)
         }
 
-        public func draw(in view: MTKView) {
+        /// MTKView's own timer stays paused: the view's display link draws (`draw(_:lateVsyncs:)`).
+        public func draw(in view: MTKView) {}
+
+        /// One display frame of the view's link (already gated to the draw rate), `lateVsyncs` display
+        /// periods after the vsync it was due on.
+        @MainActor
+        func draw(_ view: PointerMTKView, lateVsyncs: Int) {
             drawCallbacks += 1
             guard let bridge else { return }
-            drawFrame(bridge, at: Self.distance(of: view), scene: (view as? PointerMTKView)?.scene, stale: layerShrunk) {
+            drawFrame(bridge, at: Self.distance(of: view), scene: view.scene, stale: layerShrunk, lateVsyncs: lateVsyncs) {
                 unshrink(view)
                 handPace(view, bridge)
             }
@@ -218,6 +226,9 @@ import TrideKitFilamentBridge
             TrideLog.error("FilamentMetalView", "No Metal device available — Filament cannot render")
         }
         let view = PointerMTKView(frame: .zero, device: device)
+        // The view's own display link draws (`PointerMTKView.drawRate`); MTKView's timer never runs.
+        view.isPaused = true
+        view.enableSetNeedsDisplay = false
         view.handlesTouches = handlesTouches
         view.scene = scene
         context.coordinator.renderPolicy = renderPolicy
@@ -269,10 +280,10 @@ import TrideKitFilamentBridge
         loadSceneIfNeeded(context.coordinator, view: uiView)
     }
 
-    /// The draw rate on the view and the wake rate on the scene's tick loop (`applyRenderRate`).
+    /// The draw rate on the view's link and the wake rate on the scene's tick loop (`applyRenderRate`).
     private func applyRenderRate(to view: MTKView, _ coordinator: Coordinator) {
         let fps = coordinator.applyRenderRate(preferredFPS, scene: scene)
-        if view.preferredFramesPerSecond != fps { view.preferredFramesPerSecond = fps }
+        (view as? PointerMTKView)?.drawRate = fps
     }
 
     private func handRenderOverrides(_ coordinator: Coordinator) {
@@ -280,6 +291,7 @@ import TrideKitFilamentBridge
     }
 
     public static func dismantleUIView(_ uiView: MTKView, coordinator: Coordinator) {
+        (uiView as? PointerMTKView)?.stopDrawing()
         coordinator.bridge?.dispose()
         coordinator.bridge = nil
     }
@@ -289,9 +301,145 @@ import TrideKitFilamentBridge
 /// `MTKView` that tells its `TrideKitScene` the view's size whenever it lays out and, with
 /// `handlesTouches`, hands it one finger in view points (`FingerPhase`): down / move, and on the lift
 /// up then cancel — a finger does not hover, so the scene hears it leave. Other fingers are ignored
-/// (one pointer); without a scene it behaves as a plain `MTKView`.
+/// (one pointer); without a scene it behaves as a plain `MTKView`. Its frames come from its own
+/// display link, the window screen's, while it is in a window whose scene is not in the background,
+/// gated to `drawRate` by `DrawPacer` (as the macOS view): the link's timestamps say which vsyncs the
+/// main thread missed.
 @available(iOS 17.0, macCatalyst 17.0, *)
 final class PointerMTKView: MTKView {
+    /// Frames a second the link draws; 60 unless the view's `preferredFPS` says else.
+    var drawRate = 60 {
+        didSet {
+            guard oldValue != drawRate else { return }
+            drawPacer.setRate(drawRate)
+            drawLink?.preferredFrameRateRange = Self.range(drawRate)
+        }
+    }
+
+    private var drawPacer = DrawPacer(fps: 60)
+    /// `nonisolated(unsafe)` so `deinit` can invalidate it.
+    nonisolated(unsafe) private var drawLink: CADisplayLink?
+    nonisolated(unsafe) private var sceneObservers: [NSObjectProtocol] = []
+    /// The screen the link follows: the window's, where its vsyncs and refresh rate come from.
+    private(set) weak var linkScreen: UIScreen?
+    /// Stands in for the window scene's state in tests (UIKit's own cannot be set there).
+    var activationStateForTesting: UIScene.ActivationState?
+
+    override init(frame: CGRect, device: MTLDevice?) {
+        super.init(frame: frame, device: device)
+        observeScene()
+    }
+
+    required init(coder: NSCoder) {
+        super.init(coder: coder)
+        observeScene()
+    }
+
+    /// Whether the link draws follows the window scene, never `UIApplication.shared` (unavailable in app
+    /// extensions): a scene in the background submits no GPU work, so the link rests there, as
+    /// MTKView's own timer does. The way back resumes it twice over: on `willEnterForeground`, and
+    /// on `didActivate` for a link made in between, while the scene still says background.
+    private func observeScene() {
+        let center = NotificationCenter.default
+        sceneObservers.append(center.addObserver(
+            forName: UIScene.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self, self.isOwnScene(note.object) else { return }
+                self.drawLink?.isPaused = true
+            }
+        })
+        for name in [UIScene.willEnterForegroundNotification, UIScene.didActivateNotification] {
+            sceneObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self, self.isOwnScene(note.object) else { return }
+                    self.resumeDrawing()
+                }
+            })
+        }
+    }
+
+    private func isOwnScene(_ object: Any?) -> Bool {
+        (object as AnyObject?) === window?.windowScene
+    }
+
+    private var sceneInBackground: Bool {
+        (activationStateForTesting ?? window?.windowScene?.activationState) == .background
+    }
+
+    deinit {
+        for observer in sceneObservers { NotificationCenter.default.removeObserver(observer) }
+        drawLink?.invalidate()
+    }
+
+    private static func range(_ fps: Int) -> CAFrameRateRange {
+        CAFrameRateRange(minimum: Float(fps), maximum: Float(fps), preferred: Float(fps))
+    }
+
+    /// A link on the window's screen (an external display or a Catalyst window keeps its own rate),
+    /// made anew when the view shows on another screen.
+    private func startDrawing() {
+        guard let screen = window?.screen else { return }
+        if let drawLink, linkScreen === screen {
+            // Moved straight into another window on the same screen: rest or run as its scene does.
+            if sceneInBackground { drawLink.isPaused = true } else { resumeDrawing() }
+            return
+        }
+        drawLink?.invalidate()
+        let target = LinkTarget(self)
+        let selector = #selector(LinkTarget.frame(_:))
+        let link = screen.displayLink(withTarget: target, selector: selector)
+            ?? CADisplayLink(target: target, selector: selector)
+        link.preferredFrameRateRange = Self.range(drawRate)
+        link.isPaused = sceneInBackground
+        link.add(to: .main, forMode: .common)
+        drawLink = link
+        linkScreen = screen
+        drawPacer.reset()
+    }
+
+    /// The window scene moved to another screen: a running link is made anew on it (`true`).
+    @discardableResult
+    private func followScreen() -> Bool {
+        guard drawLink != nil, let screen = window?.screen, screen !== linkScreen else { return false }
+        startDrawing()
+        return true
+    }
+
+    /// The link stops (the view left its window or is dismantled); the scene stays.
+    func stopDrawing() {
+        drawLink?.invalidate()
+        drawLink = nil
+        linkScreen = nil
+    }
+
+    /// Back from the background: the gap is no lateness. A running link is left alone.
+    private func resumeDrawing() {
+        guard let drawLink, drawLink.isPaused else { return }
+        drawPacer.reset()
+        drawLink.isPaused = false
+    }
+
+    /// The link rests (the scene is in the background).
+    var drawingPaused: Bool { drawLink?.isPaused ?? true }
+
+    fileprivate func displayFrame(_ link: CADisplayLink) {
+        if followScreen() { return }
+        guard let coordinator = delegate as? FilamentMetalView.Coordinator else { return }
+        guard drawPacer.admit(link.timestamp, linkPeriod: link.targetTimestamp - link.timestamp,
+                              displayHz: coordinator.displayRefreshRate) else { return }
+        coordinator.draw(self, lateVsyncs: drawPacer.lateVsyncs)
+    }
+
+    /// The link's target, holding the view weakly: a link retains its target until invalidated.
+    private final class LinkTarget: NSObject {
+        weak var view: PointerMTKView?
+        init(_ view: PointerMTKView) { self.view = view }
+        @objc func frame(_ link: CADisplayLink) {
+            MainActor.assumeIsolated { view?.displayFrame(link) }
+        }
+    }
+
     /// The scene the view shows — it hears the size with or without the touches.
     weak var scene: TrideKitScene? {
         didSet {
@@ -320,12 +468,18 @@ final class PointerMTKView: MTKView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        followScreen()
         reportSize()
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil { (delegate as? FilamentMetalView.Coordinator)?.leftWindow() }
+        if window == nil {
+            stopDrawing()
+            (delegate as? FilamentMetalView.Coordinator)?.leftWindow()
+        } else {
+            startDrawing()
+        }
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {

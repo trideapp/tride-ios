@@ -2470,13 +2470,7 @@ public func FfiConverterTypeEvalDiagnostic_lower(_ value: EvalDiagnostic) -> Rus
  */
 public struct TickResult {
     /**
-     * JSON Pointers (RFC 6901) of every property mutated by this tick.
-     *
-     * Deprecated since 0.22.0, removed in 0.23.0: use `mutations[i].pointer`.
-     */
-    public var dirtyPointers: [String]
-    /**
-     * Same mutations carried with their JSON-encoded values.
+     * Every property this tick mutated: its JSON Pointer and its typed value.
      */
     public var mutations: [TrideMutation]
     /**
@@ -2494,12 +2488,7 @@ public struct TickResult {
     // declare one manually.
     public init(
         /**
-         * JSON Pointers (RFC 6901) of every property mutated by this tick.
-         *
-         * Deprecated since 0.22.0, removed in 0.23.0: use `mutations[i].pointer`.
-         */dirtyPointers: [String], 
-        /**
-         * Same mutations carried with their JSON-encoded values.
+         * Every property this tick mutated: its JSON Pointer and its typed value.
          */mutations: [TrideMutation], 
         /**
          * Per-binding eval failures collected during this tick.
@@ -2509,7 +2498,6 @@ public struct TickResult {
          * `request_full_frame`): `setBones` per mesh part, the part's box beside. After `advance`,
          * the last of each one its ticks moved. Additive (R-FFIStability).
          */bonePalettes: [TrideBonePalette] = []) {
-        self.dirtyPointers = dirtyPointers
         self.mutations = mutations
         self.diagnostics = diagnostics
         self.bonePalettes = bonePalettes
@@ -2520,9 +2508,6 @@ public struct TickResult {
 
 extension TickResult: Equatable, Hashable {
     public static func ==(lhs: TickResult, rhs: TickResult) -> Bool {
-        if lhs.dirtyPointers != rhs.dirtyPointers {
-            return false
-        }
         if lhs.mutations != rhs.mutations {
             return false
         }
@@ -2536,7 +2521,6 @@ extension TickResult: Equatable, Hashable {
     }
 
     public func hash(into hasher: inout Hasher) {
-        hasher.combine(dirtyPointers)
         hasher.combine(mutations)
         hasher.combine(diagnostics)
         hasher.combine(bonePalettes)
@@ -2551,7 +2535,6 @@ public struct FfiConverterTypeTickResult: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TickResult {
         return
             try TickResult(
-                dirtyPointers: FfiConverterSequenceString.read(from: &buf), 
                 mutations: FfiConverterSequenceTypeTrideMutation.read(from: &buf), 
                 diagnostics: FfiConverterSequenceTypeEvalDiagnostic.read(from: &buf), 
                 bonePalettes: FfiConverterSequenceTypeTrideBonePalette.read(from: &buf)
@@ -2559,7 +2542,6 @@ public struct FfiConverterTypeTickResult: FfiConverterRustBuffer {
     }
 
     public static func write(_ value: TickResult, into buf: inout [UInt8]) {
-        FfiConverterSequenceString.write(value.dirtyPointers, into: &buf)
         FfiConverterSequenceTypeTrideMutation.write(value.mutations, into: &buf)
         FfiConverterSequenceTypeEvalDiagnostic.write(value.diagnostics, into: &buf)
         FfiConverterSequenceTypeTrideBonePalette.write(value.bonePalettes, into: &buf)
@@ -4240,6 +4222,85 @@ public func FfiConverterTypeTrideDynamicResolutionOptions_lift(_ buf: RustBuffer
 #endif
 public func FfiConverterTypeTrideDynamicResolutionOptions_lower(_ value: TrideDynamicResolutionOptions) -> RustBuffer {
     return FfiConverterTypeTrideDynamicResolutionOptions.lower(value)
+}
+
+
+/**
+ * The host's dynamic resolution: on or off, and the scales Filament may draw at (the share of the
+ * view's pixels along one axis). Clamped as Filament does — `min_scale` within 1/1024…2,
+ * `max_scale` within `min_scale`…2 — each clamp said once; off keeps the scene's scales.
+ */
+public struct TrideDynamicResolutionOverride {
+    public var enabled: Bool
+    public var minScale: Float
+    public var maxScale: Float
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(enabled: Bool, minScale: Float = Float(0.5), maxScale: Float = Float(1.0)) {
+        self.enabled = enabled
+        self.minScale = minScale
+        self.maxScale = maxScale
+    }
+}
+
+
+
+extension TrideDynamicResolutionOverride: Equatable, Hashable {
+    public static func ==(lhs: TrideDynamicResolutionOverride, rhs: TrideDynamicResolutionOverride) -> Bool {
+        if lhs.enabled != rhs.enabled {
+            return false
+        }
+        if lhs.minScale != rhs.minScale {
+            return false
+        }
+        if lhs.maxScale != rhs.maxScale {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(enabled)
+        hasher.combine(minScale)
+        hasher.combine(maxScale)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideDynamicResolutionOverride: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideDynamicResolutionOverride {
+        return
+            try TrideDynamicResolutionOverride(
+                enabled: FfiConverterBool.read(from: &buf), 
+                minScale: FfiConverterFloat.read(from: &buf), 
+                maxScale: FfiConverterFloat.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TrideDynamicResolutionOverride, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.enabled, into: &buf)
+        FfiConverterFloat.write(value.minScale, into: &buf)
+        FfiConverterFloat.write(value.maxScale, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideDynamicResolutionOverride_lift(_ buf: RustBuffer) throws -> TrideDynamicResolutionOverride {
+    return try FfiConverterTypeTrideDynamicResolutionOverride.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideDynamicResolutionOverride_lower(_ value: TrideDynamicResolutionOverride) -> RustBuffer {
+    return FfiConverterTypeTrideDynamicResolutionOverride.lower(value)
 }
 
 
@@ -6295,7 +6356,7 @@ public func FfiConverterTypeTrideMaterialGraphValue_lower(_ value: TrideMaterial
 
 
 /**
- * Filament 1.77.1's `gltfio::MaterialKey` (`MaterialProvider.h:48-106`), field for field: what
+ * Filament 1.81.0's `gltfio::MaterialKey` (`MaterialProvider.h:52-126`), field for field: what
  * the host passes to `UbershaderProvider::createMaterialInstance` — the key gltfio's
  * `getMaterialKey` computes for the primitive (`alpha_mode`: `opaque` / `mask` / `blend`).
  */
@@ -6342,10 +6403,26 @@ public struct TrideMaterialKey {
     public var hasSpecularColorTexture: Bool
     public var specularTextureUv: UInt8
     public var specularColorTextureUv: UInt8
+    public var hasRetroreflection: Bool
+    public var hasRetroreflectionTexture: Bool
+    public var retroreflectionUv: UInt8
+    public var hasIridescenceTexture: Bool
+    public var iridescenceUv: UInt8
+    public var hasIridescenceThicknessTexture: Bool
+    public var iridescenceThicknessUv: UInt8
+    public var hasIridescence: Bool
+    public var anisotropyUv: UInt8
+    public var hasAnisotropyTexture: Bool
+    public var diffuseTransmissionUv: UInt8
+    public var hasAnisotropy: Bool
+    public var diffuseTransmissionColorUv: UInt8
+    public var hasDiffuseTransmissionTexture: Bool
+    public var hasDiffuseTransmissionColorTexture: Bool
+    public var hasDiffuseTransmission: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(doubleSided: Bool, unlit: Bool, hasVertexColors: Bool, hasBaseColorTexture: Bool, hasNormalTexture: Bool, hasOcclusionTexture: Bool, hasEmissiveTexture: Bool, useSpecularGlossiness: Bool, alphaMode: String, enableDiagnostics: Bool, hasMetallicRoughnessTexture: Bool, metallicRoughnessUv: UInt8, baseColorUv: UInt8, hasClearCoatTexture: Bool, clearCoatUv: UInt8, hasClearCoatRoughnessTexture: Bool, clearCoatRoughnessUv: UInt8, hasClearCoatNormalTexture: Bool, clearCoatNormalUv: UInt8, hasClearCoat: Bool, hasTransmission: Bool, hasTextureTransforms: Bool, emissiveUv: UInt8, aoUv: UInt8, normalUv: UInt8, hasTransmissionTexture: Bool, transmissionUv: UInt8, hasSheenColorTexture: Bool, sheenColorUv: UInt8, hasSheenRoughnessTexture: Bool, sheenRoughnessUv: UInt8, hasVolumeThicknessTexture: Bool, volumeThicknessUv: UInt8, hasSheen: Bool, hasIor: Bool, hasVolume: Bool, hasDispersion: Bool, hasSpecular: Bool, hasSpecularTexture: Bool, hasSpecularColorTexture: Bool, specularTextureUv: UInt8, specularColorTextureUv: UInt8) {
+    public init(doubleSided: Bool, unlit: Bool, hasVertexColors: Bool, hasBaseColorTexture: Bool, hasNormalTexture: Bool, hasOcclusionTexture: Bool, hasEmissiveTexture: Bool, useSpecularGlossiness: Bool, alphaMode: String, enableDiagnostics: Bool, hasMetallicRoughnessTexture: Bool, metallicRoughnessUv: UInt8, baseColorUv: UInt8, hasClearCoatTexture: Bool, clearCoatUv: UInt8, hasClearCoatRoughnessTexture: Bool, clearCoatRoughnessUv: UInt8, hasClearCoatNormalTexture: Bool, clearCoatNormalUv: UInt8, hasClearCoat: Bool, hasTransmission: Bool, hasTextureTransforms: Bool, emissiveUv: UInt8, aoUv: UInt8, normalUv: UInt8, hasTransmissionTexture: Bool, transmissionUv: UInt8, hasSheenColorTexture: Bool, sheenColorUv: UInt8, hasSheenRoughnessTexture: Bool, sheenRoughnessUv: UInt8, hasVolumeThicknessTexture: Bool, volumeThicknessUv: UInt8, hasSheen: Bool, hasIor: Bool, hasVolume: Bool, hasDispersion: Bool, hasSpecular: Bool, hasSpecularTexture: Bool, hasSpecularColorTexture: Bool, specularTextureUv: UInt8, specularColorTextureUv: UInt8, hasRetroreflection: Bool, hasRetroreflectionTexture: Bool, retroreflectionUv: UInt8, hasIridescenceTexture: Bool, iridescenceUv: UInt8, hasIridescenceThicknessTexture: Bool, iridescenceThicknessUv: UInt8, hasIridescence: Bool, anisotropyUv: UInt8, hasAnisotropyTexture: Bool, diffuseTransmissionUv: UInt8, hasAnisotropy: Bool, diffuseTransmissionColorUv: UInt8, hasDiffuseTransmissionTexture: Bool, hasDiffuseTransmissionColorTexture: Bool, hasDiffuseTransmission: Bool) {
         self.doubleSided = doubleSided
         self.unlit = unlit
         self.hasVertexColors = hasVertexColors
@@ -6388,6 +6465,22 @@ public struct TrideMaterialKey {
         self.hasSpecularColorTexture = hasSpecularColorTexture
         self.specularTextureUv = specularTextureUv
         self.specularColorTextureUv = specularColorTextureUv
+        self.hasRetroreflection = hasRetroreflection
+        self.hasRetroreflectionTexture = hasRetroreflectionTexture
+        self.retroreflectionUv = retroreflectionUv
+        self.hasIridescenceTexture = hasIridescenceTexture
+        self.iridescenceUv = iridescenceUv
+        self.hasIridescenceThicknessTexture = hasIridescenceThicknessTexture
+        self.iridescenceThicknessUv = iridescenceThicknessUv
+        self.hasIridescence = hasIridescence
+        self.anisotropyUv = anisotropyUv
+        self.hasAnisotropyTexture = hasAnisotropyTexture
+        self.diffuseTransmissionUv = diffuseTransmissionUv
+        self.hasAnisotropy = hasAnisotropy
+        self.diffuseTransmissionColorUv = diffuseTransmissionColorUv
+        self.hasDiffuseTransmissionTexture = hasDiffuseTransmissionTexture
+        self.hasDiffuseTransmissionColorTexture = hasDiffuseTransmissionColorTexture
+        self.hasDiffuseTransmission = hasDiffuseTransmission
     }
 }
 
@@ -6521,6 +6614,54 @@ extension TrideMaterialKey: Equatable, Hashable {
         if lhs.specularColorTextureUv != rhs.specularColorTextureUv {
             return false
         }
+        if lhs.hasRetroreflection != rhs.hasRetroreflection {
+            return false
+        }
+        if lhs.hasRetroreflectionTexture != rhs.hasRetroreflectionTexture {
+            return false
+        }
+        if lhs.retroreflectionUv != rhs.retroreflectionUv {
+            return false
+        }
+        if lhs.hasIridescenceTexture != rhs.hasIridescenceTexture {
+            return false
+        }
+        if lhs.iridescenceUv != rhs.iridescenceUv {
+            return false
+        }
+        if lhs.hasIridescenceThicknessTexture != rhs.hasIridescenceThicknessTexture {
+            return false
+        }
+        if lhs.iridescenceThicknessUv != rhs.iridescenceThicknessUv {
+            return false
+        }
+        if lhs.hasIridescence != rhs.hasIridescence {
+            return false
+        }
+        if lhs.anisotropyUv != rhs.anisotropyUv {
+            return false
+        }
+        if lhs.hasAnisotropyTexture != rhs.hasAnisotropyTexture {
+            return false
+        }
+        if lhs.diffuseTransmissionUv != rhs.diffuseTransmissionUv {
+            return false
+        }
+        if lhs.hasAnisotropy != rhs.hasAnisotropy {
+            return false
+        }
+        if lhs.diffuseTransmissionColorUv != rhs.diffuseTransmissionColorUv {
+            return false
+        }
+        if lhs.hasDiffuseTransmissionTexture != rhs.hasDiffuseTransmissionTexture {
+            return false
+        }
+        if lhs.hasDiffuseTransmissionColorTexture != rhs.hasDiffuseTransmissionColorTexture {
+            return false
+        }
+        if lhs.hasDiffuseTransmission != rhs.hasDiffuseTransmission {
+            return false
+        }
         return true
     }
 
@@ -6567,6 +6708,22 @@ extension TrideMaterialKey: Equatable, Hashable {
         hasher.combine(hasSpecularColorTexture)
         hasher.combine(specularTextureUv)
         hasher.combine(specularColorTextureUv)
+        hasher.combine(hasRetroreflection)
+        hasher.combine(hasRetroreflectionTexture)
+        hasher.combine(retroreflectionUv)
+        hasher.combine(hasIridescenceTexture)
+        hasher.combine(iridescenceUv)
+        hasher.combine(hasIridescenceThicknessTexture)
+        hasher.combine(iridescenceThicknessUv)
+        hasher.combine(hasIridescence)
+        hasher.combine(anisotropyUv)
+        hasher.combine(hasAnisotropyTexture)
+        hasher.combine(diffuseTransmissionUv)
+        hasher.combine(hasAnisotropy)
+        hasher.combine(diffuseTransmissionColorUv)
+        hasher.combine(hasDiffuseTransmissionTexture)
+        hasher.combine(hasDiffuseTransmissionColorTexture)
+        hasher.combine(hasDiffuseTransmission)
     }
 }
 
@@ -6619,7 +6776,23 @@ public struct FfiConverterTypeTrideMaterialKey: FfiConverterRustBuffer {
                 hasSpecularTexture: FfiConverterBool.read(from: &buf), 
                 hasSpecularColorTexture: FfiConverterBool.read(from: &buf), 
                 specularTextureUv: FfiConverterUInt8.read(from: &buf), 
-                specularColorTextureUv: FfiConverterUInt8.read(from: &buf)
+                specularColorTextureUv: FfiConverterUInt8.read(from: &buf), 
+                hasRetroreflection: FfiConverterBool.read(from: &buf), 
+                hasRetroreflectionTexture: FfiConverterBool.read(from: &buf), 
+                retroreflectionUv: FfiConverterUInt8.read(from: &buf), 
+                hasIridescenceTexture: FfiConverterBool.read(from: &buf), 
+                iridescenceUv: FfiConverterUInt8.read(from: &buf), 
+                hasIridescenceThicknessTexture: FfiConverterBool.read(from: &buf), 
+                iridescenceThicknessUv: FfiConverterUInt8.read(from: &buf), 
+                hasIridescence: FfiConverterBool.read(from: &buf), 
+                anisotropyUv: FfiConverterUInt8.read(from: &buf), 
+                hasAnisotropyTexture: FfiConverterBool.read(from: &buf), 
+                diffuseTransmissionUv: FfiConverterUInt8.read(from: &buf), 
+                hasAnisotropy: FfiConverterBool.read(from: &buf), 
+                diffuseTransmissionColorUv: FfiConverterUInt8.read(from: &buf), 
+                hasDiffuseTransmissionTexture: FfiConverterBool.read(from: &buf), 
+                hasDiffuseTransmissionColorTexture: FfiConverterBool.read(from: &buf), 
+                hasDiffuseTransmission: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -6666,6 +6839,22 @@ public struct FfiConverterTypeTrideMaterialKey: FfiConverterRustBuffer {
         FfiConverterBool.write(value.hasSpecularColorTexture, into: &buf)
         FfiConverterUInt8.write(value.specularTextureUv, into: &buf)
         FfiConverterUInt8.write(value.specularColorTextureUv, into: &buf)
+        FfiConverterBool.write(value.hasRetroreflection, into: &buf)
+        FfiConverterBool.write(value.hasRetroreflectionTexture, into: &buf)
+        FfiConverterUInt8.write(value.retroreflectionUv, into: &buf)
+        FfiConverterBool.write(value.hasIridescenceTexture, into: &buf)
+        FfiConverterUInt8.write(value.iridescenceUv, into: &buf)
+        FfiConverterBool.write(value.hasIridescenceThicknessTexture, into: &buf)
+        FfiConverterUInt8.write(value.iridescenceThicknessUv, into: &buf)
+        FfiConverterBool.write(value.hasIridescence, into: &buf)
+        FfiConverterUInt8.write(value.anisotropyUv, into: &buf)
+        FfiConverterBool.write(value.hasAnisotropyTexture, into: &buf)
+        FfiConverterUInt8.write(value.diffuseTransmissionUv, into: &buf)
+        FfiConverterBool.write(value.hasAnisotropy, into: &buf)
+        FfiConverterUInt8.write(value.diffuseTransmissionColorUv, into: &buf)
+        FfiConverterBool.write(value.hasDiffuseTransmissionTexture, into: &buf)
+        FfiConverterBool.write(value.hasDiffuseTransmissionColorTexture, into: &buf)
+        FfiConverterBool.write(value.hasDiffuseTransmission, into: &buf)
     }
 }
 
@@ -7384,13 +7573,6 @@ public struct TrideMutation {
      */
     public var pointer: String
     /**
-     * The value JSON-encoded.
-     *
-     * Deprecated since 0.22.0, removed in 0.23.0: use `typed_value` (`Json { raw }` carries the
-     * same text for shapes without a typed variant).
-     */
-    public var valueJson: String
-    /**
      * Typed payload — avoids JSON serialization overhead (OPT-4).
      */
     public var typedValue: TrideTypedValue
@@ -7402,16 +7584,9 @@ public struct TrideMutation {
          * JSON Pointer (RFC 6901) into the glTF document.
          */pointer: String, 
         /**
-         * The value JSON-encoded.
-         *
-         * Deprecated since 0.22.0, removed in 0.23.0: use `typed_value` (`Json { raw }` carries the
-         * same text for shapes without a typed variant).
-         */valueJson: String, 
-        /**
          * Typed payload — avoids JSON serialization overhead (OPT-4).
          */typedValue: TrideTypedValue) {
         self.pointer = pointer
-        self.valueJson = valueJson
         self.typedValue = typedValue
     }
 }
@@ -7423,9 +7598,6 @@ extension TrideMutation: Equatable, Hashable {
         if lhs.pointer != rhs.pointer {
             return false
         }
-        if lhs.valueJson != rhs.valueJson {
-            return false
-        }
         if lhs.typedValue != rhs.typedValue {
             return false
         }
@@ -7434,7 +7606,6 @@ extension TrideMutation: Equatable, Hashable {
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(pointer)
-        hasher.combine(valueJson)
         hasher.combine(typedValue)
     }
 }
@@ -7448,14 +7619,12 @@ public struct FfiConverterTypeTrideMutation: FfiConverterRustBuffer {
         return
             try TrideMutation(
                 pointer: FfiConverterString.read(from: &buf), 
-                valueJson: FfiConverterString.read(from: &buf), 
                 typedValue: FfiConverterTypeTrideTypedValue.read(from: &buf)
         )
     }
 
     public static func write(_ value: TrideMutation, into buf: inout [UInt8]) {
         FfiConverterString.write(value.pointer, into: &buf)
-        FfiConverterString.write(value.valueJson, into: &buf)
         FfiConverterTypeTrideTypedValue.write(value.typedValue, into: &buf)
     }
 }
@@ -9191,9 +9360,10 @@ public func FfiConverterTypeTrideRecordStandard_lower(_ value: TrideRecordStanda
 
 /**
  * The host's render knobs over the scene's render settings; every `None` keeps the
- * scene's value. Bloom, shadows and depth of field only switch off: `Some(true)` keeps the
- * scene's. `temporal_effects: Some(false)` switches off what makes a frame depend on the frames
- * before it — dithering, temporal anti-aliasing, dynamic resolution — for output that repeats.
+ * scene's value. MSAA and dynamic resolution go both ways. Bloom, shadows and depth of field only
+ * switch off: `Some(true)` keeps the scene's. `temporal_effects: Some(false)` switches off what
+ * makes a frame depend on the frames before it — dithering, temporal anti-aliasing, dynamic
+ * resolution — for output that repeats, and wins over `dynamic_resolution`.
  */
 public struct TrideRenderOverrides {
     public var msaa: Bool?
@@ -9205,19 +9375,21 @@ public struct TrideRenderOverrides {
     public var shadows: Bool?
     public var depthOfField: Bool?
     public var temporalEffects: Bool?
+    public var dynamicResolution: TrideDynamicResolutionOverride?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(msaa: Bool? = nil, 
         /**
          * 2, 4 or 8; another count keeps the scene's, with one warning.
-         */msaaSamples: UInt8? = nil, bloom: Bool? = nil, shadows: Bool? = nil, depthOfField: Bool? = nil, temporalEffects: Bool? = nil) {
+         */msaaSamples: UInt8? = nil, bloom: Bool? = nil, shadows: Bool? = nil, depthOfField: Bool? = nil, temporalEffects: Bool? = nil, dynamicResolution: TrideDynamicResolutionOverride? = nil) {
         self.msaa = msaa
         self.msaaSamples = msaaSamples
         self.bloom = bloom
         self.shadows = shadows
         self.depthOfField = depthOfField
         self.temporalEffects = temporalEffects
+        self.dynamicResolution = dynamicResolution
     }
 }
 
@@ -9243,6 +9415,9 @@ extension TrideRenderOverrides: Equatable, Hashable {
         if lhs.temporalEffects != rhs.temporalEffects {
             return false
         }
+        if lhs.dynamicResolution != rhs.dynamicResolution {
+            return false
+        }
         return true
     }
 
@@ -9253,6 +9428,7 @@ extension TrideRenderOverrides: Equatable, Hashable {
         hasher.combine(shadows)
         hasher.combine(depthOfField)
         hasher.combine(temporalEffects)
+        hasher.combine(dynamicResolution)
     }
 }
 
@@ -9269,7 +9445,8 @@ public struct FfiConverterTypeTrideRenderOverrides: FfiConverterRustBuffer {
                 bloom: FfiConverterOptionBool.read(from: &buf), 
                 shadows: FfiConverterOptionBool.read(from: &buf), 
                 depthOfField: FfiConverterOptionBool.read(from: &buf), 
-                temporalEffects: FfiConverterOptionBool.read(from: &buf)
+                temporalEffects: FfiConverterOptionBool.read(from: &buf), 
+                dynamicResolution: FfiConverterOptionTypeTrideDynamicResolutionOverride.read(from: &buf)
         )
     }
 
@@ -9280,6 +9457,7 @@ public struct FfiConverterTypeTrideRenderOverrides: FfiConverterRustBuffer {
         FfiConverterOptionBool.write(value.shadows, into: &buf)
         FfiConverterOptionBool.write(value.depthOfField, into: &buf)
         FfiConverterOptionBool.write(value.temporalEffects, into: &buf)
+        FfiConverterOptionTypeTrideDynamicResolutionOverride.write(value.dynamicResolution, into: &buf)
     }
 }
 
@@ -13177,6 +13355,30 @@ fileprivate struct FfiConverterOptionTypeTrideDatablockMesh: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeTrideDynamicResolutionOverride: FfiConverterRustBuffer {
+    typealias SwiftType = TrideDynamicResolutionOverride?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeTrideDynamicResolutionOverride.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeTrideDynamicResolutionOverride.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeTrideEnvironmentDescriptor: FfiConverterRustBuffer {
     typealias SwiftType = TrideEnvironmentDescriptor?
 
@@ -14607,7 +14809,7 @@ fileprivate struct FfiConverterDictionaryStringTypeTrideValue: FfiConverterRustB
  * chunk schedule) and return the observation JSON (`{frames, latestFrame, spectrumHash,
  * tableHash, table}`) — or `{"error": "…"}`.
  *
- * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
  * replacement.
  */
 public func audioCorpusObserve(fixtureJson: String) -> String {
@@ -14633,7 +14835,7 @@ public func buildInfo() -> TrideBuildInfo {
  * camera's lanes as loaded and its world matrices as FNV-1a hashes of their bits) — or
  * `{"error": "…"}`.
  *
- * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
  * replacement.
  */
 public func cameraCorpusObserve(fixtureJson: String) -> String {
@@ -14650,7 +14852,7 @@ public func cameraCorpusObserve(fixtureJson: String) -> String {
  * `audio.<input>.<probe>` as `name=<f32 hex bits>`, is absent without a Sound probe) — or
  * `{"error": "…"}`.
  *
- * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
  * replacement.
  */
 public func clonerCorpusObserve(fixtureJson: String) -> String {
@@ -14665,7 +14867,7 @@ public func clonerCorpusObserve(fixtureJson: String) -> String {
  * `tools/fixtures/core-parity/deformers-corpus.json` and return the observation JSON (`{nodes}` —
  * every bent node's streams hashed bit for bit) — or `{"error": "…"}`.
  *
- * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
  * replacement.
  */
 public func deformersCorpusObserve(fixtureJson: String) -> String {
@@ -14696,7 +14898,7 @@ public func eulerToQuat(euler: [Double], order: String) -> [Double] {
  * JSON array (one per step: the snapshot, the report, a write's answer, the state after a tick)
  * — or `{"error": "…"}`.
  *
- * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
  * replacement.
  */
 public func inputsCorpusObserve(fixtureJson: String) -> String {
@@ -14713,7 +14915,7 @@ public func inputsCorpusObserve(fixtureJson: String) -> String {
  * topology, contentHash}`) — or `{"error": "…"}`. Swift/Kotlin corpus tests
  * compare it byte-for-byte with the Rust-recorded `expected` block.
  *
- * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
  * replacement.
  */
 public func lsystemCorpusObserve(fixtureJson: String) -> String {
@@ -14751,7 +14953,7 @@ public func materialPackageInfo(bytes: Data) -> TrideMaterialPackageInfo? {
  * fixture of `tools/fixtures/core-parity/material-record-corpus.json` and return its probes as a
  * JSON array (package named, problem, table, values hash, graph key) — or `{"error": "…"}`.
  *
- * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
  * replacement.
  */
 public func materialRecordCorpusObserve(fixtureJson: String) -> String {
@@ -14766,7 +14968,7 @@ public func materialRecordCorpusObserve(fixtureJson: String) -> String {
  * fixture of `tools/fixtures/core-parity/noise-corpus.json` and return the observation JSON
  * (`{samples, contentHash, loopExact, minBits, maxBits, headBits}`) — or `{"error": "…"}`.
  *
- * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
  * replacement.
  */
 public func noiseCorpusObserve(fixtureJson: String) -> String {
@@ -14781,7 +14983,7 @@ public func noiseCorpusObserve(fixtureJson: String) -> String {
  * fixture of `tools/fixtures/core-parity/noise-palette-corpus.json` and return the observation
  * JSON (`{samples, contentHash, loopExact, minBits, maxBits, headBits}`) — or `{"error": "…"}`.
  *
- * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
  * replacement.
  */
 public func noisePaletteCorpusObserve(fixtureJson: String) -> String {
@@ -14826,7 +15028,7 @@ public func quatToEuler(q: [Double], order: String) -> [Double] {
  * (`{nodes, contentHash?, turned}` — every turned node's quaternion as `f32` hex bits, the
  * clones' instance hash after the turn pass) — or `{"error": "…"}`.
  *
- * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
  * replacement.
  */
 public func tagsCorpusObserve(fixtureJson: String) -> String {
@@ -14856,7 +15058,7 @@ public func takeCoreNotices() -> [String] {
  * layout and each Extrude's solid as hashes, the `text.<input>` events, `missingGlyphs`) — or
  * `{"error": "…"}`.
  *
- * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
  * replacement.
  */
 public func textCorpusObserve(fixtureJson: String, fonts: [Data]) -> String {
@@ -14873,7 +15075,7 @@ public func textCorpusObserve(fixtureJson: String, fonts: [Data]) -> String {
  * (`{samplesHash, tangentsHash, values, mid}` — the channel's samples and resolved handles as
  * FNV-1a hashes of their `f64` bits) — or `{"error": "…"}`.
  *
- * Deprecated since 0.22.0, removed in 0.23.0: a probe of Tride's own parity tests, no
+ * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
  * replacement.
  */
 public func timelineCorpusObserve(fixtureJson: String) -> String {
@@ -14911,28 +15113,28 @@ private var initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_audio_corpus_observe() != 62224) {
+    if (uniffi_tride_ffi_checksum_func_audio_corpus_observe() != 21162) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_func_build_info() != 23486) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_camera_corpus_observe() != 36241) {
+    if (uniffi_tride_ffi_checksum_func_camera_corpus_observe() != 38773) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_cloner_corpus_observe() != 21259) {
+    if (uniffi_tride_ffi_checksum_func_cloner_corpus_observe() != 54005) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_deformers_corpus_observe() != 22991) {
+    if (uniffi_tride_ffi_checksum_func_deformers_corpus_observe() != 52645) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_func_euler_to_quat() != 25503) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_inputs_corpus_observe() != 63285) {
+    if (uniffi_tride_ffi_checksum_func_inputs_corpus_observe() != 1100) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_lsystem_corpus_observe() != 411) {
+    if (uniffi_tride_ffi_checksum_func_lsystem_corpus_observe() != 1302) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_func_material_object_seed() != 29860) {
@@ -14941,13 +15143,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_func_material_package_info() != 28650) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_material_record_corpus_observe() != 58553) {
+    if (uniffi_tride_ffi_checksum_func_material_record_corpus_observe() != 5508) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_noise_corpus_observe() != 22356) {
+    if (uniffi_tride_ffi_checksum_func_noise_corpus_observe() != 20169) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_noise_palette_corpus_observe() != 2123) {
+    if (uniffi_tride_ffi_checksum_func_noise_palette_corpus_observe() != 34698) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_func_pixelation_grid() != 34165) {
@@ -14956,16 +15158,16 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_func_quat_to_euler() != 49064) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_tags_corpus_observe() != 34144) {
+    if (uniffi_tride_ffi_checksum_func_tags_corpus_observe() != 45212) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_func_take_core_notices() != 50196) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_text_corpus_observe() != 58818) {
+    if (uniffi_tride_ffi_checksum_func_text_corpus_observe() != 51322) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_timeline_corpus_observe() != 55639) {
+    if (uniffi_tride_ffi_checksum_func_timeline_corpus_observe() != 13281) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_func_tone_curve() != 5998) {
