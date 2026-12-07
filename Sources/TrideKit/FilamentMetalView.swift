@@ -124,6 +124,11 @@ import TrideKitFilamentBridge
     public final class Coordinator: SceneViewCoordinator, MTKViewDelegate {
         /// The layer was shrunk to 1 × 1 on a memory warning while far (its last frame went with it).
         private(set) var layerShrunk = false
+        /// The drawable size the layer and Filament were last given (`takeDrawableSize`).
+        private(set) var takenSize: CGSize?
+        /// Runs after every display frame the view's link hands in, drawn or not (view tests read
+        /// the frame's sizes there).
+        var afterFrameForTesting: (() -> Void)?
         weak var view: MTKView?
         private var foregroundObserver: NSObjectProtocol?
         private var memoryObserver: NSObjectProtocol?
@@ -148,11 +153,8 @@ import TrideKitFilamentBridge
             if let memoryObserver { NotificationCenter.default.removeObserver(memoryObserver) }
         }
 
-        public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-            // A shrunk layer's 1 × 1 is no size of the view: the scene keeps its frame and camera.
-            if layerShrunk { return }
-            bridge?.resize(size)
-        }
+        /// The size is taken before each frame (`takeDrawableSize`), not here.
+        public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
         /// MTKView's own timer stays paused: the view's display link draws (`draw(_:lateVsyncs:)`).
         public func draw(in view: MTKView) {}
@@ -164,8 +166,27 @@ import TrideKitFilamentBridge
             drawCallbacks += 1
             guard let bridge else { return }
             drawFrame(bridge, at: Self.distance(of: view), scene: view.scene, stale: layerShrunk, lateVsyncs: lateVsyncs) {
-                unshrink(view)
+                takeDrawableSize(view, bridge)
                 handPace(view, bridge)
+            }
+            afterFrameForTesting?()
+        }
+
+        /// The view's drawn size (its bounds × `contentScaleFactor`, rounded, as on macOS) reaches the
+        /// layer and Filament before every frame that draws. MTKView hands its own size to the layer
+        /// only from its own draw (seen on the simulator), and that never runs here; Filament draws into
+        /// the layer's drawable at the size it was given, so a layer left at an older size is stretched
+        /// over the view. The camera's framing for a new aspect follows at that frame, not at layout.
+        @MainActor
+        private func takeDrawableSize(_ view: MTKView, _ bridge: FilamentBridge) {
+            let scale = view.contentScaleFactor
+            let size = CGSize(width: (view.bounds.width * scale).rounded(), height: (view.bounds.height * scale).rounded())
+            guard size.width >= 1, size.height >= 1, let layer = view.layer as? CAMetalLayer else { return }
+            layerShrunk = false
+            if layer.drawableSize != size { layer.drawableSize = size }
+            if takenSize != size {
+                takenSize = size
+                bridge.resize(size)
             }
         }
 
@@ -195,19 +216,12 @@ import TrideKitFilamentBridge
                 if bridge.hasSurface { bridge.releaseSurface() }
             case .far:
                 if bridge.hasSurface { bridge.releaseSurface() }
-                if let view, !layerShrunk {
+                // The layer alone: MTKView's own drawableSize would move its contentScaleFactor too.
+                if let layer = view?.layer as? CAMetalLayer, !layerShrunk {
                     layerShrunk = true
-                    view.drawableSize = CGSize(width: 1, height: 1)
+                    layer.drawableSize = CGSize(width: 1, height: 1)
                 }
             }
-        }
-
-        @MainActor
-        private func unshrink(_ view: MTKView) {
-            guard layerShrunk else { return }
-            layerShrunk = false
-            let scale = view.contentScaleFactor
-            view.drawableSize = CGSize(width: max(1, view.bounds.width * scale), height: max(1, view.bounds.height * scale))
         }
 
         /// The view's frame in its window against the window's bounds (the screen it shows on).
@@ -245,8 +259,8 @@ import TrideKitFilamentBridge
         guard let metalLayer = view.layer as? CAMetalLayer else {
             preconditionFailure("MTKView must be backed by CAMetalLayer")
         }
-        // The first drawableSize is .zero: start at 1×1, the real size arrives through
-        // mtkView(_:drawableSizeWillChange:).
+        // The first drawableSize is .zero: start at 1×1, the real size arrives before the first frame
+        // (`takeDrawableSize`).
         let initialSize = view.drawableSize == .zero
             ? CGSize(width: 1, height: 1)
             : view.drawableSize
@@ -266,7 +280,7 @@ import TrideKitFilamentBridge
     }
 
     public func updateUIView(_ uiView: MTKView, context: Context) {
-        // The size comes through MTKViewDelegate; the bridge is never recreated — a SwiftUI body update
+        // The size is taken before each frame; the bridge is never recreated — a SwiftUI body update
         // (an overlay changing) must not lose the scene. Only the policy, rate, knobs, scale, scene and
         // touches follow.
         context.coordinator.renderPolicy = renderPolicy
