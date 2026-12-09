@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| Tride commit | `73a84365e` |
-| Runtime commit | `6ddb6f1c` — what `TrideKitScene.buildInfo.commit` reports |
-| Date | 2026-12-07 |
-| Scene format | 0.78.0 — TrideKit opens `.trd` of this format and older |
-| Runtime (FFI) | 0.0.86 |
+| Tride commit | `aafb28df3` |
+| Runtime commit | `a4d8a63c` — what `TrideKitScene.buildInfo.commit` reports |
+| Date | 2026-12-09 |
+| Scene format | 0.80.0 — TrideKit opens `.trd` of this format and older |
+| Runtime (FFI) | 0.0.89 |
 | Filament | 1.81.0 (built from Google's source with Tride's patches) |
 
 Tride Editor — of the same release (the `tride-editor` stream) or of a snapshot of the same day

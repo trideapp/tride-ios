@@ -4543,15 +4543,25 @@ public struct TrideEnvironmentLight {
     public var source: TrideEnvironmentSourceRef?
     public var lux: Double
     public var rotation: [Double]
+    /**
+     * The environment entry that lights (the top one with «lights»), its slug; `None` when none
+     * does. Additive (R-FFIStability).
+     */
+    public var id: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(kind: String, rgb: [Double], source: TrideEnvironmentSourceRef?, lux: Double, rotation: [Double]) {
+    public init(kind: String, rgb: [Double], source: TrideEnvironmentSourceRef?, lux: Double, rotation: [Double], 
+        /**
+         * The environment entry that lights (the top one with «lights»), its slug; `None` when none
+         * does. Additive (R-FFIStability).
+         */id: String? = nil) {
         self.kind = kind
         self.rgb = rgb
         self.source = source
         self.lux = lux
         self.rotation = rotation
+        self.id = id
     }
 }
 
@@ -4574,6 +4584,9 @@ extension TrideEnvironmentLight: Equatable, Hashable {
         if lhs.rotation != rhs.rotation {
             return false
         }
+        if lhs.id != rhs.id {
+            return false
+        }
         return true
     }
 
@@ -4583,6 +4596,7 @@ extension TrideEnvironmentLight: Equatable, Hashable {
         hasher.combine(source)
         hasher.combine(lux)
         hasher.combine(rotation)
+        hasher.combine(id)
     }
 }
 
@@ -4598,7 +4612,8 @@ public struct FfiConverterTypeTrideEnvironmentLight: FfiConverterRustBuffer {
                 rgb: FfiConverterSequenceDouble.read(from: &buf), 
                 source: FfiConverterOptionTypeTrideEnvironmentSourceRef.read(from: &buf), 
                 lux: FfiConverterDouble.read(from: &buf), 
-                rotation: FfiConverterSequenceDouble.read(from: &buf)
+                rotation: FfiConverterSequenceDouble.read(from: &buf), 
+                id: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -4608,6 +4623,7 @@ public struct FfiConverterTypeTrideEnvironmentLight: FfiConverterRustBuffer {
         FfiConverterOptionTypeTrideEnvironmentSourceRef.write(value.source, into: &buf)
         FfiConverterDouble.write(value.lux, into: &buf)
         FfiConverterSequenceDouble.write(value.rotation, into: &buf)
+        FfiConverterOptionString.write(value.id, into: &buf)
     }
 }
 
@@ -4703,6 +4719,88 @@ public func FfiConverterTypeTrideEnvironmentSourceRef_lift(_ buf: RustBuffer) th
 #endif
 public func FfiConverterTypeTrideEnvironmentSourceRef_lower(_ value: TrideEnvironmentSourceRef) -> RustBuffer {
     return FfiConverterTypeTrideEnvironmentSourceRef.lower(value)
+}
+
+
+/**
+ * Flow coordinates of a point on a generated plant: a pulse with route `r` lights the points whose
+ * `route` interval `[lo, hi)` holds `r`, when its head passes `distance`.
+ */
+public struct TrideFlowPoint {
+    /**
+     * Metres from the generator origin along the tree.
+     */
+    public var distance: Float
+    /**
+     * Route interval `[lo, hi)` within `[0, 1)`, length 2.
+     */
+    public var route: [Float]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Metres from the generator origin along the tree.
+         */distance: Float, 
+        /**
+         * Route interval `[lo, hi)` within `[0, 1)`, length 2.
+         */route: [Float]) {
+        self.distance = distance
+        self.route = route
+    }
+}
+
+
+
+extension TrideFlowPoint: Equatable, Hashable {
+    public static func ==(lhs: TrideFlowPoint, rhs: TrideFlowPoint) -> Bool {
+        if lhs.distance != rhs.distance {
+            return false
+        }
+        if lhs.route != rhs.route {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(distance)
+        hasher.combine(route)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideFlowPoint: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideFlowPoint {
+        return
+            try TrideFlowPoint(
+                distance: FfiConverterFloat.read(from: &buf), 
+                route: FfiConverterSequenceFloat.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TrideFlowPoint, into buf: inout [UInt8]) {
+        FfiConverterFloat.write(value.distance, into: &buf)
+        FfiConverterSequenceFloat.write(value.route, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideFlowPoint_lift(_ buf: RustBuffer) throws -> TrideFlowPoint {
+    return try FfiConverterTypeTrideFlowPoint.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideFlowPoint_lower(_ value: TrideFlowPoint) -> RustBuffer {
+    return FfiConverterTypeTrideFlowPoint.lower(value)
 }
 
 
@@ -7306,6 +7404,18 @@ public struct TrideModuleFrame {
      */
     public var scale: Float
     public var birth: UInt32
+    /**
+     * Per-axis factor on top of `scale` along the module's own `X`, `Y`, `Z` (`K(sx, sy, sz)`),
+     * `[1, 1, 1]` otherwise; a TRS built from the frame scales by `scale × stretch`. Every frame
+     * from the core carries 3; empty only in a frame a host builds itself. Additive
+     * (R-FFIStability).
+     */
+    public var stretch: [Float]
+    /**
+     * Where the attachment point sits on the plant as a pulse sees it. Every frame from the core
+     * carries it; `None` only in a frame a host builds itself. Additive (R-FFIStability).
+     */
+    public var flow: TrideFlowPoint?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -7315,7 +7425,17 @@ public struct TrideModuleFrame {
          */rotation: [Float], 
         /**
          * Uniform scale relative to the base segment width (`1` = authored size).
-         */scale: Float, birth: UInt32) {
+         */scale: Float, birth: UInt32, 
+        /**
+         * Per-axis factor on top of `scale` along the module's own `X`, `Y`, `Z` (`K(sx, sy, sz)`),
+         * `[1, 1, 1]` otherwise; a TRS built from the frame scales by `scale × stretch`. Every frame
+         * from the core carries 3; empty only in a frame a host builds itself. Additive
+         * (R-FFIStability).
+         */stretch: [Float] = [], 
+        /**
+         * Where the attachment point sits on the plant as a pulse sees it. Every frame from the core
+         * carries it; `None` only in a frame a host builds itself. Additive (R-FFIStability).
+         */flow: TrideFlowPoint? = nil) {
         self.symbol = symbol
         self.position = position
         self.heading = heading
@@ -7324,6 +7444,8 @@ public struct TrideModuleFrame {
         self.rotation = rotation
         self.scale = scale
         self.birth = birth
+        self.stretch = stretch
+        self.flow = flow
     }
 }
 
@@ -7355,6 +7477,12 @@ extension TrideModuleFrame: Equatable, Hashable {
         if lhs.birth != rhs.birth {
             return false
         }
+        if lhs.stretch != rhs.stretch {
+            return false
+        }
+        if lhs.flow != rhs.flow {
+            return false
+        }
         return true
     }
 
@@ -7367,6 +7495,8 @@ extension TrideModuleFrame: Equatable, Hashable {
         hasher.combine(rotation)
         hasher.combine(scale)
         hasher.combine(birth)
+        hasher.combine(stretch)
+        hasher.combine(flow)
     }
 }
 
@@ -7385,7 +7515,9 @@ public struct FfiConverterTypeTrideModuleFrame: FfiConverterRustBuffer {
                 up: FfiConverterSequenceFloat.read(from: &buf), 
                 rotation: FfiConverterSequenceFloat.read(from: &buf), 
                 scale: FfiConverterFloat.read(from: &buf), 
-                birth: FfiConverterUInt32.read(from: &buf)
+                birth: FfiConverterUInt32.read(from: &buf), 
+                stretch: FfiConverterSequenceFloat.read(from: &buf), 
+                flow: FfiConverterOptionTypeTrideFlowPoint.read(from: &buf)
         )
     }
 
@@ -7398,6 +7530,8 @@ public struct FfiConverterTypeTrideModuleFrame: FfiConverterRustBuffer {
         FfiConverterSequenceFloat.write(value.rotation, into: &buf)
         FfiConverterFloat.write(value.scale, into: &buf)
         FfiConverterUInt32.write(value.birth, into: &buf)
+        FfiConverterSequenceFloat.write(value.stretch, into: &buf)
+        FfiConverterOptionTypeTrideFlowPoint.write(value.flow, into: &buf)
     }
 }
 
@@ -9936,6 +10070,11 @@ public struct TrideSkyMap {
      * Column-major 3×3, the map's rotation in the light's world.
      */
     public var rotation: [Double]
+    /**
+     * The environment entry whose map this is (the top shown map), its slug. Every map from the
+     * core carries it; empty only in a map a host builds itself. Additive (R-FFIStability).
+     */
+    public var id: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -9948,11 +10087,16 @@ public struct TrideSkyMap {
          */alpha: Double, 
         /**
          * Column-major 3×3, the map's rotation in the light's world.
-         */rotation: [Double]) {
+         */rotation: [Double], 
+        /**
+         * The environment entry whose map this is (the top shown map), its slug. Every map from the
+         * core carries it; empty only in a map a host builds itself. Additive (R-FFIStability).
+         */id: String = "") {
         self.source = source
         self.scale = scale
         self.alpha = alpha
         self.rotation = rotation
+        self.id = id
     }
 }
 
@@ -9972,6 +10116,9 @@ extension TrideSkyMap: Equatable, Hashable {
         if lhs.rotation != rhs.rotation {
             return false
         }
+        if lhs.id != rhs.id {
+            return false
+        }
         return true
     }
 
@@ -9980,6 +10127,7 @@ extension TrideSkyMap: Equatable, Hashable {
         hasher.combine(scale)
         hasher.combine(alpha)
         hasher.combine(rotation)
+        hasher.combine(id)
     }
 }
 
@@ -9994,7 +10142,8 @@ public struct FfiConverterTypeTrideSkyMap: FfiConverterRustBuffer {
                 source: FfiConverterTypeTrideEnvironmentSourceRef.read(from: &buf), 
                 scale: FfiConverterDouble.read(from: &buf), 
                 alpha: FfiConverterDouble.read(from: &buf), 
-                rotation: FfiConverterSequenceDouble.read(from: &buf)
+                rotation: FfiConverterSequenceDouble.read(from: &buf), 
+                id: FfiConverterString.read(from: &buf)
         )
     }
 
@@ -10003,6 +10152,7 @@ public struct FfiConverterTypeTrideSkyMap: FfiConverterRustBuffer {
         FfiConverterDouble.write(value.scale, into: &buf)
         FfiConverterDouble.write(value.alpha, into: &buf)
         FfiConverterSequenceDouble.write(value.rotation, into: &buf)
+        FfiConverterString.write(value.id, into: &buf)
     }
 }
 
@@ -13451,6 +13601,30 @@ fileprivate struct FfiConverterOptionTypeTrideEnvironmentSourceRef: FfiConverter
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeTrideFlowPoint: FfiConverterRustBuffer {
+    typealias SwiftType = TrideFlowPoint?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeTrideFlowPoint.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeTrideFlowPoint.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeTrideGeneratedGeometry: FfiConverterRustBuffer {
     typealias SwiftType = TrideGeneratedGeometry?
 
@@ -14023,31 +14197,6 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterString.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceData: FfiConverterRustBuffer {
-    typealias SwiftType = [Data]
-
-    public static func write(_ value: [Data], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterData.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [Data] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [Data]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterData.read(from: &buf))
         }
         return seq
     }
@@ -14804,76 +14953,11 @@ fileprivate struct FfiConverterDictionaryStringTypeTrideValue: FfiConverterRustB
     }
 }
 /**
- * Cross-runtime parity probe for the sound analyser, used only by the corpus tests: observe one
- * fixture of `tools/fixtures/core-parity/audio-corpus.json` (its synthetic signal fed in its
- * chunk schedule) and return the observation JSON (`{frames, latestFrame, spectrumHash,
- * tableHash, table}`) — or `{"error": "…"}`.
- *
- * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
- * replacement.
- */
-public func audioCorpusObserve(fixtureJson: String) -> String {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_func_audio_corpus_observe(
-        FfiConverterString.lower(fixtureJson),$0
-    )
-})
-}
-/**
  * This runtime's build — `TrideKitScene.buildInfo` shows it on Apple platforms and Android.
  */
 public func buildInfo() -> TrideBuildInfo {
     return try!  FfiConverterTypeTrideBuildInfo.lift(try! rustCall() {
     uniffi_tride_ffi_fn_func_build_info($0
-    )
-})
-}
-/**
- * Cross-runtime parity probe of cameras, used only by the corpus tests: observe one fixture of
- * `tools/fixtures/core-parity/camera-corpus.json` and return the observation JSON (`{lanes,
- * keysHash, worldHash, samples, mid}` — the manifest loaded and ticked by the runtime, its
- * camera's lanes as loaded and its world matrices as FNV-1a hashes of their bits) — or
- * `{"error": "…"}`.
- *
- * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
- * replacement.
- */
-public func cameraCorpusObserve(fixtureJson: String) -> String {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_func_camera_corpus_observe(
-        FfiConverterString.lower(fixtureJson),$0
-    )
-})
-}
-/**
- * Cross-runtime parity probe for the cloner evaluator: observe one
- * fixture of `tools/fixtures/core-parity/cloner-corpus.json` and return the observation JSON
- * (`{clones, leaves, segments, skipped, contentHash, audio}`; `audio`, the scene's
- * `audio.<input>.<probe>` as `name=<f32 hex bits>`, is absent without a Sound probe) — or
- * `{"error": "…"}`.
- *
- * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
- * replacement.
- */
-public func clonerCorpusObserve(fixtureJson: String) -> String {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_func_cloner_corpus_observe(
-        FfiConverterString.lower(fixtureJson),$0
-    )
-})
-}
-/**
- * Cross-runtime parity probe for deformers, used only by the corpus tests: observe one fixture of
- * `tools/fixtures/core-parity/deformers-corpus.json` and return the observation JSON (`{nodes}` —
- * every bent node's streams hashed bit for bit) — or `{"error": "…"}`.
- *
- * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
- * replacement.
- */
-public func deformersCorpusObserve(fixtureJson: String) -> String {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_func_deformers_corpus_observe(
-        FfiConverterString.lower(fixtureJson),$0
     )
 })
 }
@@ -14889,39 +14973,6 @@ public func eulerToQuat(euler: [Double], order: String) -> [Double] {
     uniffi_tride_ffi_fn_func_euler_to_quat(
         FfiConverterSequenceDouble.lower(euler),
         FfiConverterString.lower(order),$0
-    )
-})
-}
-/**
- * Cross-runtime parity probe of the inputs batch, used only by the corpus tests: replay one
- * fixture of `tools/fixtures/core-parity/inputs-corpus.json` and return its observations as a
- * JSON array (one per step: the snapshot, the report, a write's answer, the state after a tick)
- * — or `{"error": "…"}`.
- *
- * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
- * replacement.
- */
-public func inputsCorpusObserve(fixtureJson: String) -> String {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_func_inputs_corpus_observe(
-        FfiConverterString.lower(fixtureJson),$0
-    )
-})
-}
-/**
- * Cross-runtime parity probe: evaluate one fixture of
- * `tools/fixtures/core-parity/lsystem-geometry-corpus.json` and return the
- * observation JSON (`{modules, segments, frames, vertexCount, indexCount,
- * topology, contentHash}`) — or `{"error": "…"}`. Swift/Kotlin corpus tests
- * compare it byte-for-byte with the Rust-recorded `expected` block.
- *
- * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
- * replacement.
- */
-public func lsystemCorpusObserve(fixtureJson: String) -> String {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_func_lsystem_corpus_observe(
-        FfiConverterString.lower(fixtureJson),$0
     )
 })
 }
@@ -14945,51 +14996,6 @@ public func materialPackageInfo(bytes: Data) -> TrideMaterialPackageInfo? {
     return try!  FfiConverterOptionTypeTrideMaterialPackageInfo.lift(try! rustCall() {
     uniffi_tride_ffi_fn_func_material_package_info(
         FfiConverterData.lower(bytes),$0
-    )
-})
-}
-/**
- * Cross-runtime parity probe of node-material records, used only by the corpus tests: load one
- * fixture of `tools/fixtures/core-parity/material-record-corpus.json` and return its probes as a
- * JSON array (package named, problem, table, values hash, graph key) — or `{"error": "…"}`.
- *
- * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
- * replacement.
- */
-public func materialRecordCorpusObserve(fixtureJson: String) -> String {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_func_material_record_corpus_observe(
-        FfiConverterString.lower(fixtureJson),$0
-    )
-})
-}
-/**
- * Cross-runtime parity probe for the looping 4D noise: observe one
- * fixture of `tools/fixtures/core-parity/noise-corpus.json` and return the observation JSON
- * (`{samples, contentHash, loopExact, minBits, maxBits, headBits}`) — or `{"error": "…"}`.
- *
- * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
- * replacement.
- */
-public func noiseCorpusObserve(fixtureJson: String) -> String {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_func_noise_corpus_observe(
-        FfiConverterString.lower(fixtureJson),$0
-    )
-})
-}
-/**
- * Cross-runtime parity probe for the noise palette, used only by the corpus tests: observe one
- * fixture of `tools/fixtures/core-parity/noise-palette-corpus.json` and return the observation
- * JSON (`{samples, contentHash, loopExact, minBits, maxBits, headBits}`) — or `{"error": "…"}`.
- *
- * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
- * replacement.
- */
-public func noisePaletteCorpusObserve(fixtureJson: String) -> String {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_func_noise_palette_corpus_observe(
-        FfiConverterString.lower(fixtureJson),$0
     )
 })
 }
@@ -15023,22 +15029,6 @@ public func quatToEuler(q: [Double], order: String) -> [Double] {
 })
 }
 /**
- * Cross-runtime parity probe for Look at Camera, used only by the corpus tests: observe one
- * fixture of `tools/fixtures/core-parity/tags-corpus.json` and return the observation JSON
- * (`{nodes, contentHash?, turned}` — every turned node's quaternion as `f32` hex bits, the
- * clones' instance hash after the turn pass) — or `{"error": "…"}`.
- *
- * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
- * replacement.
- */
-public func tagsCorpusObserve(fixtureJson: String) -> String {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_func_tags_corpus_observe(
-        FfiConverterString.lower(fixtureJson),$0
-    )
-})
-}
-/**
  * The core's degrade notices (`warn_once!`, each once per process) raised since the last call, in
  * the order raised. A bridge calls it after each tick and load, outside any scene call, and writes
  * them to its own log and diagnostics; from the first call on, `tride-ffi` writes no notice to the
@@ -15048,40 +15038,6 @@ public func tagsCorpusObserve(fixtureJson: String) -> String {
 public func takeCoreNotices() -> [String] {
     return try!  FfiConverterSequenceString.lift(try! rustCall() {
     uniffi_tride_ffi_fn_func_take_core_notices($0
-    )
-})
-}
-/**
- * Cross-runtime parity probe of texts, used only by the corpus tests: replay one fixture of
- * `tools/fixtures/core-parity/text-corpus.json` with its font files (`fonts`, one per
- * `fixture.fonts` entry, same order) and return its observations as a JSON array (each text's
- * layout and each Extrude's solid as hashes, the `text.<input>` events, `missingGlyphs`) — or
- * `{"error": "…"}`.
- *
- * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
- * replacement.
- */
-public func textCorpusObserve(fixtureJson: String, fonts: [Data]) -> String {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_func_text_corpus_observe(
-        FfiConverterString.lower(fixtureJson),
-        FfiConverterSequenceData.lower(fonts),$0
-    )
-})
-}
-/**
- * Cross-runtime parity probe of timeline keys: observe one fixture of
- * `tools/fixtures/core-parity/timeline-corpus.json` and return the observation JSON
- * (`{samplesHash, tangentsHash, values, mid}` — the channel's samples and resolved handles as
- * FNV-1a hashes of their `f64` bits) — or `{"error": "…"}`.
- *
- * Deprecated since 0.22.0, removed in 0.24.0: a probe of Tride's own parity tests, no
- * replacement.
- */
-public func timelineCorpusObserve(fixtureJson: String) -> String {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_func_timeline_corpus_observe(
-        FfiConverterString.lower(fixtureJson),$0
     )
 })
 }
@@ -15113,28 +15069,10 @@ private var initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_audio_corpus_observe() != 21162) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_tride_ffi_checksum_func_build_info() != 23486) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_camera_corpus_observe() != 38773) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_tride_ffi_checksum_func_cloner_corpus_observe() != 54005) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_tride_ffi_checksum_func_deformers_corpus_observe() != 52645) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_tride_ffi_checksum_func_euler_to_quat() != 25503) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_tride_ffi_checksum_func_inputs_corpus_observe() != 1100) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_tride_ffi_checksum_func_lsystem_corpus_observe() != 1302) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_func_material_object_seed() != 29860) {
@@ -15143,31 +15081,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_func_material_package_info() != 28650) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_material_record_corpus_observe() != 5508) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_tride_ffi_checksum_func_noise_corpus_observe() != 20169) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_tride_ffi_checksum_func_noise_palette_corpus_observe() != 34698) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_tride_ffi_checksum_func_pixelation_grid() != 34165) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_func_quat_to_euler() != 49064) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_func_tags_corpus_observe() != 45212) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_tride_ffi_checksum_func_take_core_notices() != 50196) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_tride_ffi_checksum_func_text_corpus_observe() != 51322) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_tride_ffi_checksum_func_timeline_corpus_observe() != 13281) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_func_tone_curve() != 5998) {

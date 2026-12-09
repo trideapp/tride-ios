@@ -1,4 +1,4 @@
-# TrideKit for iOS — Tride 0.23.1
+# TrideKit for iOS — Tride 0.24.0
 
 Plays Tride scenes (`.trd`) in an iOS or macOS app: the Tride runtime, the Filament renderer and a SwiftUI view on
 top of them. A scene is built in Tride Editor ([tride-editor](https://github.com/trideapp/tride-editor))
@@ -22,7 +22,7 @@ what changed — `CHANGELOG.md`.
 ## In your app
 
 1. File → Add Package Dependencies… → `https://github.com/trideapp/tride-ios` → Dependency Rule
-   "Up to Next Major Version" from 0.23.1.
+   "Up to Next Major Version" from 0.24.0.
 2. Add the **TrideKit** product to your app target (it also exposes the runtime's types — `TrideValue`
    and others; a separate **TrideCore** is only for a target that needs no rendering).
 3. In the target's Build Settings: Excluded Architectures → "+" for Any iOS Simulator SDK → `x86_64`
@@ -85,6 +85,65 @@ Next: `scene.subscribeEvents { print($0.name) }`, `try scene.setBinding("work_el
 `try scene.trigger("begin")` — in that order before `play()`, so the first step brings the initial events
 and takes the first values (see "Order of calls and the first frame" in [Docs/API.md](Docs/API.md)). Which Tride an app carries —
 `TrideKitScene.buildInfo` (release, commit, `.trd` format); attach it to a bug report.
+
+## Frame statistics: when to lower quality
+
+`scene.frameStats()` (main thread) tells you whether the view showing the scene keeps up. It is `nil` while no
+view shows the scene; a new view counts from zero. The counters only grow: read twice and take the difference over
+the window you want.
+
+```swift
+var last = scene.frameStats()
+// once a second, on the main thread
+guard let now = scene.frameStats() else { return }
+let before = last ?? now
+last = now
+let gpuBehind = now.framesDroppedByGpu - before.framesDroppedByGpu
+let mainBehind = now.vsyncsMissed - before.vsyncsMissed
+if gpuBehind > 3 { pixelScale = 2 }           // fewer pixels, or preferredFPS = 30, or render knobs off
+if mainBehind > 3 { /* your own work on the main thread is too long */ }
+```
+
+| Field | Means |
+|---|---|
+| `framesDrawn` | Frames handed to Filament |
+| `framesDroppedByGpu` | Frames Filament skipped because the GPU had not finished the ones before: **the GPU is behind** |
+| `vsyncsMissed` | Display periods by which frames that were due came late: **the main thread is behind**. A `preferredFPS` that does not divide the screen's rate or a low one (30 on 120 Hz) is on time; an `.onDemand` view with nothing to draw counts nothing |
+| `stepsLate` | Wakes that found the scene's background step unfinished (its own thread is behind) |
+| `gpuMillis` | GPU time of the last frame Filament timed (median of its recent ones), ms; `nil` before three frames were timed |
+| `targetFrameMillis` | The frame time the view aims at: `1000 × interval / refreshRate` for its `preferredFPS` on its display (an iPhone app without `CADisableMinimumFrameDurationOnPhone` is held at 60 Hz) |
+| `resolutionScaleX`, `resolutionScaleY` | The scale dynamic resolution drew the last frame at; 1 when it is off |
+
+**Lower quality on `framesDroppedByGpu` and `vsyncsMissed`, not on `gpuMillis`.** `gpuMillis` is the GPU time at
+the clock the GPU ran at, not spare capacity: the GPU's clock follows the load, so the same scene measured 7.2 ms
+at 60 fps and 12.0 ms at 30 on an iPhone 13 Pro Max. With several views on one screen the view drawn second
+carries its neighbour's GPU work inside its `gpuMillis` (+55–60 % on that iPhone): do not add the views' numbers.
+
+Device heat is not in these numbers: read `ProcessInfo.processInfo.thermalState` yourself (and its
+`thermalStateDidChangeNotification`).
+
+### Dynamic resolution
+
+Instead of lowering quality yourself, let Filament draw the scene at fewer pixels while the GPU is behind:
+
+```swift
+scene.setRenderOverrides(TrideRenderOverrides(
+    dynamicResolution: TrideDynamicResolutionOverride(enabled: true, minScale: 0.5, maxScale: 1)
+))
+// or TrideSceneView(scene: scene, renderOverrides: …)
+```
+
+- It goes both ways: on over a scene that has it off, off over one that has it on (the scene's scales stay for
+  when you clear the knob). Scales are clamped as Filament clamps them: `minScale` within 1/1024…2, `maxScale`
+  within `minScale`…2, each clamp said once (`subscribeDiagnostics`). The scene's quality setting stays.
+- `temporalEffects: false` switches it off whatever `dynamicResolution` says.
+- It aims at `targetFrameMillis` and reads the same GPU time as `gpuMillis`: use it on a screen with **one playing
+  scene**. In a carousel play the item on screen and pause the others, or the second view shrinks for its
+  neighbour's work.
+- Where the GPU times no frame Filament keeps the full resolution; the scene says so once.
+- Measured on an iPhone 13 Pro Max with the GPU overloaded 1.5–2 times (a busy scene at 6× its pixels, 60 fps):
+  frames dropped 2–5 times fewer, yet the rate not held all the time and the scale moving within seconds. It
+  does not replace a lower `preferredFPS` or `pixelScale` on a hot phone.
 
 ## Sound the scene hears
 
