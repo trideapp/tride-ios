@@ -1,4 +1,4 @@
-# TrideKit for iOS — Tride 0.24.0
+# TrideKit for iOS — Tride 0.25.0
 
 Plays Tride scenes (`.trd`) in an iOS or macOS app: the Tride runtime, the Filament renderer and a SwiftUI view on
 top of them. A scene is built in Tride Editor ([tride-editor](https://github.com/trideapp/tride-editor))
@@ -22,7 +22,7 @@ what changed — `CHANGELOG.md`.
 ## In your app
 
 1. File → Add Package Dependencies… → `https://github.com/trideapp/tride-ios` → Dependency Rule
-   "Up to Next Major Version" from 0.24.0.
+   "Up to Next Major Version" from 0.25.0.
 2. Add the **TrideKit** product to your app target (it also exposes the runtime's types — `TrideValue`
    and others; a separate **TrideCore** is only for a target that needs no rendering).
 3. In the target's Build Settings: Excluded Architectures → "+" for Any iOS Simulator SDK → `x86_64`
@@ -111,16 +111,24 @@ if mainBehind > 3 { /* your own work on the main thread is too long */ }
 | `vsyncsMissed` | Display periods by which frames that were due came late: **the main thread is behind**. A `preferredFPS` that does not divide the screen's rate or a low one (30 on 120 Hz) is on time; an `.onDemand` view with nothing to draw counts nothing |
 | `stepsLate` | Wakes that found the scene's background step unfinished (its own thread is behind) |
 | `gpuMillis` | GPU time of the last frame Filament timed (median of its recent ones), ms; `nil` before three frames were timed |
+| `gpuFramesTimed`, `gpuMillisTotal` | Frames Filament timed on the GPU, each once, and their GPU time added up, ms (`nil` until one was timed). A window's mean GPU time of a frame: the difference of `gpuMillisTotal` over that of `gpuFramesTimed` |
+| `ticks`, `tickMillis` | The scene's ticks that reached the view and the time the core spent in them, ms, on whichever thread ticks (`tickOnce`, `advance`, `reset` not counted) |
 | `targetFrameMillis` | The frame time the view aims at: `1000 × interval / refreshRate` for its `preferredFPS` on its display (an iPhone app without `CADisableMinimumFrameDurationOnPhone` is held at 60 Hz) |
 | `resolutionScaleX`, `resolutionScaleY` | The scale dynamic resolution drew the last frame at; 1 when it is off |
+| `adaptationLevel`, `adaptationReason`, `bottleneck` | Where the adaptive-load policy stands (below): its level (0 = nothing lowered), why (`.heat`, `.cpu`, `.gpu`, `.losses`, `.manual`), the side the losses of the last 2 s show. 0, `.none`, `.unseen` while it is off |
 
 **Lower quality on `framesDroppedByGpu` and `vsyncsMissed`, not on `gpuMillis`.** `gpuMillis` is the GPU time at
 the clock the GPU ran at, not spare capacity: the GPU's clock follows the load, so the same scene measured 7.2 ms
 at 60 fps and 12.0 ms at 30 on an iPhone 13 Pro Max. With several views on one screen the view drawn second
 carries its neighbour's GPU work inside its `gpuMillis` (+55–60 % on that iPhone): do not add the views' numbers.
 
+**Measuring a scene.** For a frame-time table read `gpuFramesTimed` / `gpuMillisTotal` and `ticks` / `tickMillis`
+twice and take the differences: every frame Filament timed counts once, so the mean is the frames' own, not a
+sample of `gpuMillis`. A frame's GPU time arrives a few frames late: the last frames of a window count in the
+next one. The same caveats hold: the GPU's clock, and the neighbour's work on a shared screen.
+
 Device heat is not in these numbers: read `ProcessInfo.processInfo.thermalState` yourself (and its
-`thermalStateDidChangeNotification`).
+`thermalStateDidChangeNotification`), or let the scene do it (below).
 
 ### Dynamic resolution
 
@@ -144,6 +152,41 @@ scene.setRenderOverrides(TrideRenderOverrides(
 - Measured on an iPhone 13 Pro Max with the GPU overloaded 1.5–2 times (a busy scene at 6× its pixels, 60 fps):
   frames dropped 2–5 times fewer, yet the rate not held all the time and the scale moving within seconds. It
   does not replace a lower `preferredFPS` or `pixelScale` on a hot phone.
+
+## The scene lowers its load when the phone heats up
+
+A ready policy instead of your own quality table — one line, off by default:
+
+```swift
+scene.adaptation = .balanced   // .sharp, .smooth; .off (the default) is today's behaviour
+scene.subscribeAdaptationChanges { change in analytics.log(change.level, change.reason) }   // optional
+```
+
+TrideKit reads the phone's heat (`ProcessInfo.thermalState`, at once on its change) and the view's frame losses
+(the counters above) about once a second, the runtime's policy picks a level, and the scene applies it:
+
+| Level | `.balanced` | `.sharp` (text, fine detail) | `.smooth` (scenes under a finger) |
+|---|---|---|---|
+| 1 | 30 frames a second | 30 frames a second | sharpness: the view's pixel scale to the floor |
+| 2 | sharpness | costliest cloners recomputed every 4th step | costliest cloners |
+| 3 | costliest cloners | simpler effects | simpler effects |
+| 4 | simpler effects | sharpness | 30 frames a second |
+
+- **Heat**: Nominal 0, Fair 1, Serious 2 and one more step every 2 minutes in Serious, Critical the whole ladder.
+  **Losses**: 2 s of them step down one rung. Down at once, up one rung after 60 s steady and only once cooler.
+  A rung the losses show would not help is skipped (late steps or missed vsyncs: the CPU, no sharpness rung;
+  dropped GPU frames: no cloner rung). The scene's logic stays at 60 steps a second; the clone count never changes.
+- **Ceilings and floors**: never above the view's `preferredFPS` (60 when unset) or `pixelScale` (the screen's
+  when unset); the rates are divisors of 60. `scene.minFPS` and `scene.minPixelScale` are the floors (default: no
+  rate floor, half the screen's scale and never below 1 — 1.5 on a 3x iPhone, 1 on a 2x screen).
+- **Your own level**: `scene.adaptationLevel = 2` (debugging, or an app that decides itself); `nil` gives it back
+  to the policy. Your render knobs (`setRenderOverrides`) stay on top.
+- **Simpler effects**: noise and Curl fields drop their finest octaves where those change the result by at most
+  5 % of its range, so the motion turns a little smoother; a Curl cloud rebuilds its paths once when the step comes
+  and once when it goes. The cheaper bloom of this step is not built yet: the bloom stays as designed, and the log
+  says so once.
+- An app with its own quality table either drops it or keeps setting `preferredFPS` / `pixelScale`: they
+  become the policy's ceilings.
 
 ## Sound the scene hears
 

@@ -14,6 +14,11 @@
 /// - A refused `preferredFPS` and knobs without a scene are each reported once per view.
 /// - Both platforms draw from the view's own display link through `DrawPacer`: a due frame hands the
 ///   bridge the display periods its wake came late by (the scene's frame statistics).
+/// - The view's distance is the core's (`screenPlace`, through `place(_:)`): its last answer goes back with the
+///   next place, for the band between 1.0 and 1.25 screens.
+/// - The scene's adaptive-load policy takes the view's `preferredFPS` and `pixelScale` as its
+///   ceilings; while it is on, the view draws at the rate and pixel scale it decides (`AdaptationViewHost`,
+///   re-applied on every decision), else at its own.
 
 #if (os(iOS) || os(macOS)) && canImport(SwiftUI) && canImport(TrideKitFilamentBridge)
 
@@ -24,7 +29,7 @@ import TrideCore
 import TrideKitFilamentBridge
 
 @available(iOS 17.0, macCatalyst 17.0, *)
-@_spi(TrideTesting) public class SceneViewCoordinator: NSObject {
+@_spi(TrideTesting) public class SceneViewCoordinator: NSObject, AdaptationViewHost {
     var bridge: FilamentBridge?
     var renderPolicy: TrideSceneView.RenderPolicy = .continuous
     /// The scene was handed to the bridge (loaded or failed): the bridge takes one scene.
@@ -43,9 +48,14 @@ import TrideKitFilamentBridge
     var drawCallbacks = 0
     /// Where the view stood from the screen at its last display frame.
     var screenDistance: ScreenDistance = .onScreen
+    /// The core's last answer for the view's place, handed back with the next one (`place(_:)`).
+    private var lastPlace: TrideScreenPlace?
     /// The bridge drew at least one frame (a view that comes near before it was ever on screen
     /// draws one, so it slides in with a picture).
     var drewOnce = false
+    /// The view's own `preferredFPS` and `pixelScale`, as last applied: the policy's ceilings.
+    var requestedFPS: Int?
+    var requestedPixelScale: CGFloat?
 
     /// A view on screen draws what changed (`needsRender`); `.continuous` also every display frame
     /// while its scene plays, or while temporal anti-aliasing makes still frames differ. A paused
@@ -98,10 +108,19 @@ import TrideKitFilamentBridge
     /// The display's refresh rate the view's late vsyncs count in: the one handed to Filament (60 until then).
     var displayRefreshRate: Double { handedPace?.refreshRate ?? 60 }
 
+    /// The view's distance from the screen by the core's rule (`screenPlace`): `view` is its place in its
+    /// window (`ScreenDistance.place(frame:screen:shown:)`), `nil` out of any window.
+    @MainActor
+    func place(_ view: TrideViewPlace?) -> ScreenDistance {
+        let answer = screenPlace(last: lastPlace, view: view)
+        lastPlace = answer
+        return answer.distance
+    }
+
     /// A view out of its window draws nothing: its swap chain and renderer go, the scene stays.
     @MainActor
     func leftWindow() {
-        screenDistance = .far
+        screenDistance = place(nil)
         if let bridge, bridge.hasSurface { bridge.releaseSurface() }
     }
 
@@ -140,12 +159,29 @@ import TrideKitFilamentBridge
                 TrideLog.warning("FilamentMetalView", "\(message)")
             }
         }
-        // 60 is the draw rate the view always had.
-        let fps = rate.fps ?? 60
-        drawRate = fps
-        scene?.setWakeRate(rate.fps)
-        return fps
+        requestedFPS = preferredFPS
+        // 60 is the draw rate the view always had; the scene's adaptive-load policy goes no higher.
+        let own = rate.fps ?? 60
+        scene?.adaptationView = self
+        scene?.setAdaptationRateCeiling(own)
+        let adapted = scene?.adaptedFPS
+        drawRate = adapted ?? own
+        scene?.setWakeRate(adapted ?? rate.fps)
+        return drawRate
     }
+
+    /// The pixel scale the view draws at: the scene's adaptive-load policy's while it is on (never above
+    /// the view's own: `requested`, else the screen's), else `requested` (`nil` = the screen's).
+    @MainActor
+    func pixelScale(_ requested: CGFloat?, screenScale: CGFloat, scene: TrideKitScene?) -> CGFloat? {
+        requestedPixelScale = requested
+        scene?.setAdaptationScaleCeiling(Double(requested ?? screenScale), screenScale: Double(screenScale))
+        return scene?.adaptedPixelScale.map { CGFloat($0) } ?? requested
+    }
+
+    /// The scene's policy decided anew: the platform view takes the rate and the pixel scale again.
+    @MainActor
+    func adaptationChanged() {}
 
     /// The view's render knobs reach the scene when they change (the scene re-applies its settings on
     /// the same bridge). A view that never had knobs leaves the ones the host set on the scene.

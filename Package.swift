@@ -36,28 +36,28 @@ let package = Package(
         // The Tride runtime (Rust), built for iOS, the iOS simulator and macOS (arm64 and x86_64).
         .binaryTarget(
             name: "trideFFI",
-            url: "https://github.com/trideapp/tride-ios/releases/download/v0.24.0/TrideCoreFFI.xcframework.zip",
-            checksum: "6f2265126975185e6faf66cdd69f1be644c5092d3866dff6589d2b83fa1976be"
+            url: "https://github.com/trideapp/tride-ios/releases/download/v0.25.0/TrideCoreFFI.xcframework.zip",
+            checksum: "1542d382110ea2bc9145c2967534f7a522f068ee385f3edc1c163b18c3bd8646"
         ),
         // Google Filament (Apache-2.0), built from Google's source of the pinned release, its
         // libraries merged into one per platform.
         .binaryTarget(
             name: "Filament",
-            url: "https://github.com/trideapp/tride-ios/releases/download/v0.24.0/Filament.xcframework.zip",
-            checksum: "21574848f93b13f07dbc4c09035bcac03063f03d66ee5898587d844792c5b5ab"
+            url: "https://github.com/trideapp/tride-ios/releases/download/v0.25.0/Filament.xcframework.zip",
+            checksum: "802dd5133c047fc1d2a769dff5167868ab3a9a0c03b806785aae99f2512afa2c"
         ),
         // The thin ObjC++ bridge to Filament, compiled with `-fno-rtti` like Filament itself.
         .binaryTarget(
             name: "TrideKitFilamentBridge",
-            url: "https://github.com/trideapp/tride-ios/releases/download/v0.24.0/TrideKitFilamentBridge.xcframework.zip",
-            checksum: "1dccecdad308495295322d05b3e6da56a26217f77c623173d8e785188bbf16ee"
+            url: "https://github.com/trideapp/tride-ios/releases/download/v0.25.0/TrideKitFilamentBridge.xcframework.zip",
+            checksum: "cbdaee9aaf2a990a7e78309f3c82553c9f2f291c2937c01b179a8ca18cadae85"
         ),
         // Filament's `matedit` (Google's official release of the same version, Apache-2.0) for the
         // TrideMaterials plugin.
         .binaryTarget(
             name: "matedit",
-            url: "https://github.com/trideapp/tride-ios/releases/download/v0.24.0/matedit.artifactbundle.zip",
-            checksum: "8c45551c9803e50f4bb6a42bf2229c5d191de3b568ccd0fbba78e8b1f4ad7af2"
+            url: "https://github.com/trideapp/tride-ios/releases/download/v0.25.0/matedit.artifactbundle.zip",
+            checksum: "02698029387aa01813daaab57fac5eae4b4959bebce1f91be80e18d7fb5e26ff"
         ),
         // Precompiles the materials of the app's `.trd` scenes into Metal libraries at the app's build:
         // one plugin per platform (a plugin cannot tell which platform it builds for).

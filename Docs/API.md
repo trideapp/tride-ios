@@ -188,7 +188,8 @@ scene's other settings (bloom strength, fog, tone mapping) stay as the designer 
 values go on. Set the knobs on the view (`renderOverrides`) or on the scene
 (`scene.setRenderOverrides(_:)`, read back with `scene.renderOverrides`); `nil` returns the scene's
 settings, and `scene.sceneRenderSettings` is what the scene itself sets. A change applies live, on the
-same scene. The player never changes them on its own:
+same scene. The player never changes them on its own (the adaptive load below changes the frame rate and pixel
+scale, never these knobs):
 
 ```swift
 let hot: Set<ProcessInfo.ThermalState> = [.serious, .critical]
@@ -200,6 +201,32 @@ NotificationCenter.default.addObserver(
     MainActor.assumeIsolated { scene.setRenderOverrides(knobs) }
 }
 ```
+
+## Adaptive load: the scene lowers its load when the phone heats up
+
+Instead of a quality table of your own, turn on the ready policy — one line, off by default:
+
+```swift
+scene.adaptation = .balanced   // .sharp, .smooth; .off (the default) changes nothing
+scene.subscribeAdaptationChanges { change in print(change.level, change.reason) }   // optional
+```
+
+TrideKit reads the phone's heat (`ProcessInfo.thermalState`) and the view's frame losses about once a second;
+the level it picks lowers, in this order for `.balanced`: the frame rate to 30, the sharpness (the view's pixel
+scale), how often the scene's costliest cloners are recomputed, then the effects. `.sharp` keeps sharpness for
+last (text, fine detail), `.smooth` keeps the frame rate for last (scenes under a finger). Heat Fair is level 1,
+Serious level 2 and one more every 2 minutes, Critical all; 2 seconds of lost frames step down one more. It
+steps up again one level at a time, after a calm minute. The scene's logic always runs 60 steps a second and
+the number of clones never changes.
+
+- The view's `preferredFPS` and `pixelScale` are the ceilings (60 and the screen's when unset); `scene.minFPS`
+  and `scene.minPixelScale` the floors (default: no rate floor; half the screen's scale, never below 1).
+- `scene.adaptationLevel = 2` sets the level yourself; `nil` gives it back to the policy.
+- `scene.frameStats()` carries `adaptationLevel`, `adaptationReason` and `bottleneck`.
+- Simpler effects: noise and Curl fields drop their finest octaves where those change the result by at most 5 %
+  of its range, so the motion turns a little smoother; a Curl cloud rebuilds its paths once when the step comes and
+  once when it goes. The cheaper bloom of this step is not built yet: the bloom stays as designed (the log says so
+  once).
 
 ## Camera and gestures
 

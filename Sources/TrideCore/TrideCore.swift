@@ -606,6 +606,24 @@ public protocol TrideSceneProtocol : AnyObject {
     func activeCamera()  -> String?
     
     /**
+     * Feed the policy: the device's `heat` and the view's frame `counts` as they grow. A tick's
+     * input: the next tick runs the policy on the heat and the losses of the last 2 s, the core
+     * takes its levers, and [`Self::adaptation_decision`] reads the result after that tick. About
+     * once a second, and at once when the heat changes; not at all while adaptation is off.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
+     */
+    func adapt(heat: TrideHeat, counts: TrideFrameCounts) throws 
+    
+    /**
+     * The policy's last decision as the last finished tick (or `set_adaptation`) left it, without
+     * the scene's lock; `None` before the first. The bridge applies its `fps` and `pixel_scale` to
+     * the view while adaptation is on, and leaves the view's own while it is off.
+     */
+    func adaptationDecision()  -> TrideAdaptationDecision?
+    
+    /**
      * Replay a host script from this scene's clock: the steps as
      * JSON (`[{deltaMs, inputs?}, {until, maxMs}, …]`), the final state back — plant geometry
      * evaluated once at the end. Scene events reach `subscribe_events` as the ticks run. A script
@@ -1018,6 +1036,27 @@ public protocol TrideSceneProtocol : AnyObject {
     func sealInputs() throws 
     
     /**
+     * Whether and how the scene lowers its load: `Off` (the default, today's
+     * behaviour), a profile the policy runs on what [`Self::adapt`] feeds, or a level the host
+     * picks. Lands at once — it waits for a sealed tick, never moving an input into an earlier
+     * one: off and a manual level decide at once ([`Self::adaptation_decision`]), a profile at its
+     * first `adapt`.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
+     */
+    func setAdaptation(adaptation: TrideAdaptation) throws 
+    
+    /**
+     * The view's ceilings and floors ([`TrideAdaptationLimits`]): a tick's input, read by the
+     * policy from that tick on. Send them again when the host's rate or pixel scale changes.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
+     */
+    func setAdaptationLimits(limits: TrideAdaptationLimits) throws 
+    
+    /**
      * What sounds now — call it every frame before `tick`: `input` is heard at
      * `audible_time_s` of its audio time (a track: position minus the output latency), its
      * probes times `gain`.
@@ -1043,6 +1082,16 @@ public protocol TrideSceneProtocol : AnyObject {
      * them out — the host keeps every value until it is written again. Off by default.
      */
     func setChangedOnly(enabled: Bool) throws 
+    
+    /**
+     * The core's levers as a replay sets them from its record, never running the policy: a
+     * tick's input. A stride above 4 is held at 4; with a profile on, its next decision
+     * replaces them.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
+     */
+    func setCoreLevers(levers: TrideCoreLevers) throws 
     
     /**
      * Hand out `/node/{uid}/drawVisible` — each node's visibility to the renderer, its own flag
@@ -1075,7 +1124,13 @@ public protocol TrideSceneProtocol : AnyObject {
     
     /**
      * The host's view: its size in points and — only when it does not draw through
-     * the scene's active camera — its own camera. Applies to every pointer event from now on.
+     * the scene's active camera — its own camera. Send the size the view is drawn at, with the
+     * shape of the picture drawn (its width to its height) in the space the pointer's points are
+     * in, and an own camera every frame it moves, before the next [`Self::tick`]. It applies to
+     * every pointer event from now on and tells the core what is on screen: from the next tick a
+     * cloner whose clones, and the shadows they cast, cannot reach this view is not computed
+     * until they can (its clones keep their last placement out of sight). Without a viewport
+     * everything is computed.
      *
      * # Errors
      * [`TrideError::Internal`] only on mutex poisoning.
@@ -1244,6 +1299,35 @@ public static func load(trdBytes: Data)throws  -> TrideScene {
 open func activeCamera() -> String? {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
     uniffi_tride_ffi_fn_method_tridescene_active_camera(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * Feed the policy: the device's `heat` and the view's frame `counts` as they grow. A tick's
+     * input: the next tick runs the policy on the heat and the losses of the last 2 s, the core
+     * takes its levers, and [`Self::adaptation_decision`] reads the result after that tick. About
+     * once a second, and at once when the heat changes; not at all while adaptation is off.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
+     */
+open func adapt(heat: TrideHeat, counts: TrideFrameCounts)throws  {try rustCallWithError(FfiConverterTypeTrideError.lift) {
+    uniffi_tride_ffi_fn_method_tridescene_adapt(self.uniffiClonePointer(),
+        FfiConverterTypeTrideHeat.lower(heat),
+        FfiConverterTypeTrideFrameCounts.lower(counts),$0
+    )
+}
+}
+    
+    /**
+     * The policy's last decision as the last finished tick (or `set_adaptation`) left it, without
+     * the scene's lock; `None` before the first. The bridge applies its `fps` and `pixel_scale` to
+     * the view while adaptation is on, and leaves the view's own while it is off.
+     */
+open func adaptationDecision() -> TrideAdaptationDecision? {
+    return try!  FfiConverterOptionTypeTrideAdaptationDecision.lift(try! rustCall() {
+    uniffi_tride_ffi_fn_method_tridescene_adaptation_decision(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -1972,6 +2056,37 @@ open func sealInputs()throws  {try rustCallWithError(FfiConverterTypeTrideError.
 }
     
     /**
+     * Whether and how the scene lowers its load: `Off` (the default, today's
+     * behaviour), a profile the policy runs on what [`Self::adapt`] feeds, or a level the host
+     * picks. Lands at once — it waits for a sealed tick, never moving an input into an earlier
+     * one: off and a manual level decide at once ([`Self::adaptation_decision`]), a profile at its
+     * first `adapt`.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
+     */
+open func setAdaptation(adaptation: TrideAdaptation)throws  {try rustCallWithError(FfiConverterTypeTrideError.lift) {
+    uniffi_tride_ffi_fn_method_tridescene_set_adaptation(self.uniffiClonePointer(),
+        FfiConverterTypeTrideAdaptation.lower(adaptation),$0
+    )
+}
+}
+    
+    /**
+     * The view's ceilings and floors ([`TrideAdaptationLimits`]): a tick's input, read by the
+     * policy from that tick on. Send them again when the host's rate or pixel scale changes.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
+     */
+open func setAdaptationLimits(limits: TrideAdaptationLimits)throws  {try rustCallWithError(FfiConverterTypeTrideError.lift) {
+    uniffi_tride_ffi_fn_method_tridescene_set_adaptation_limits(self.uniffiClonePointer(),
+        FfiConverterTypeTrideAdaptationLimits.lower(limits),$0
+    )
+}
+}
+    
+    /**
      * What sounds now — call it every frame before `tick`: `input` is heard at
      * `audible_time_s` of its audio time (a track: position minus the output latency), its
      * probes times `gain`.
@@ -2012,6 +2127,21 @@ open func setBinding(name: String, value: TrideValue)throws  {try rustCallWithEr
 open func setChangedOnly(enabled: Bool)throws  {try rustCallWithError(FfiConverterTypeTrideError.lift) {
     uniffi_tride_ffi_fn_method_tridescene_set_changed_only(self.uniffiClonePointer(),
         FfiConverterBool.lower(enabled),$0
+    )
+}
+}
+    
+    /**
+     * The core's levers as a replay sets them from its record, never running the policy: a
+     * tick's input. A stride above 4 is held at 4; with a profile on, its next decision
+     * replaces them.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
+     */
+open func setCoreLevers(levers: TrideCoreLevers)throws  {try rustCallWithError(FfiConverterTypeTrideError.lift) {
+    uniffi_tride_ffi_fn_method_tridescene_set_core_levers(self.uniffiClonePointer(),
+        FfiConverterTypeTrideCoreLevers.lower(levers),$0
     )
 }
 }
@@ -2067,7 +2197,13 @@ open func setInputsJson(valuesJson: String, strict: Bool)throws  -> String {
     
     /**
      * The host's view: its size in points and — only when it does not draw through
-     * the scene's active camera — its own camera. Applies to every pointer event from now on.
+     * the scene's active camera — its own camera. Send the size the view is drawn at, with the
+     * shape of the picture drawn (its width to its height) in the space the pointer's points are
+     * in, and an own camera every frame it moves, before the next [`Self::tick`]. It applies to
+     * every pointer event from now on and tells the core what is on screen: from the next tick a
+     * cloner whose clones, and the shadows they cast, cannot reach this view is not computed
+     * until they can (its clones keep their last placement out of sight). Without a viewport
+     * everything is computed.
      *
      * # Errors
      * [`TrideError::Internal`] only on mutex poisoning.
@@ -2561,6 +2697,216 @@ public func FfiConverterTypeTickResult_lift(_ buf: RustBuffer) throws -> TickRes
 #endif
 public func FfiConverterTypeTickResult_lower(_ value: TickResult) -> RustBuffer {
     return FfiConverterTypeTickResult.lower(value)
+}
+
+
+/**
+ * What a level turns on: the view's rate and pixel scale are the bridge's to apply.
+ */
+public struct TrideAdaptationDecision {
+    public var level: UInt8
+    public var reason: TrideAdaptationReason
+    public var bottleneck: TrideBottleneck
+    /**
+     * Frames a second the view draws and the scene is woken at: a divisor of 60 under the ceiling.
+     */
+    public var fps: UInt32
+    public var pixelScale: Float
+    /**
+     * The host's share of simpler effects: a cheaper bloom. No bridge draws it yet: the bloom
+     * stays as designed and the bridge says so once.
+     */
+    public var lighterBloom: Bool
+    public var core: TrideCoreLevers
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(level: UInt8, reason: TrideAdaptationReason, bottleneck: TrideBottleneck, 
+        /**
+         * Frames a second the view draws and the scene is woken at: a divisor of 60 under the ceiling.
+         */fps: UInt32, pixelScale: Float, 
+        /**
+         * The host's share of simpler effects: a cheaper bloom. No bridge draws it yet: the bloom
+         * stays as designed and the bridge says so once.
+         */lighterBloom: Bool, core: TrideCoreLevers) {
+        self.level = level
+        self.reason = reason
+        self.bottleneck = bottleneck
+        self.fps = fps
+        self.pixelScale = pixelScale
+        self.lighterBloom = lighterBloom
+        self.core = core
+    }
+}
+
+
+
+extension TrideAdaptationDecision: Equatable, Hashable {
+    public static func ==(lhs: TrideAdaptationDecision, rhs: TrideAdaptationDecision) -> Bool {
+        if lhs.level != rhs.level {
+            return false
+        }
+        if lhs.reason != rhs.reason {
+            return false
+        }
+        if lhs.bottleneck != rhs.bottleneck {
+            return false
+        }
+        if lhs.fps != rhs.fps {
+            return false
+        }
+        if lhs.pixelScale != rhs.pixelScale {
+            return false
+        }
+        if lhs.lighterBloom != rhs.lighterBloom {
+            return false
+        }
+        if lhs.core != rhs.core {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(level)
+        hasher.combine(reason)
+        hasher.combine(bottleneck)
+        hasher.combine(fps)
+        hasher.combine(pixelScale)
+        hasher.combine(lighterBloom)
+        hasher.combine(core)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideAdaptationDecision: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideAdaptationDecision {
+        return
+            try TrideAdaptationDecision(
+                level: FfiConverterUInt8.read(from: &buf), 
+                reason: FfiConverterTypeTrideAdaptationReason.read(from: &buf), 
+                bottleneck: FfiConverterTypeTrideBottleneck.read(from: &buf), 
+                fps: FfiConverterUInt32.read(from: &buf), 
+                pixelScale: FfiConverterFloat.read(from: &buf), 
+                lighterBloom: FfiConverterBool.read(from: &buf), 
+                core: FfiConverterTypeTrideCoreLevers.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TrideAdaptationDecision, into buf: inout [UInt8]) {
+        FfiConverterUInt8.write(value.level, into: &buf)
+        FfiConverterTypeTrideAdaptationReason.write(value.reason, into: &buf)
+        FfiConverterTypeTrideBottleneck.write(value.bottleneck, into: &buf)
+        FfiConverterUInt32.write(value.fps, into: &buf)
+        FfiConverterFloat.write(value.pixelScale, into: &buf)
+        FfiConverterBool.write(value.lighterBloom, into: &buf)
+        FfiConverterTypeTrideCoreLevers.write(value.core, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideAdaptationDecision_lift(_ buf: RustBuffer) throws -> TrideAdaptationDecision {
+    return try FfiConverterTypeTrideAdaptationDecision.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideAdaptationDecision_lower(_ value: TrideAdaptationDecision) -> RustBuffer {
+    return FfiConverterTypeTrideAdaptationDecision.lower(value)
+}
+
+
+/**
+ * The view's ceilings — the host's own rate (`preferredFPS`, 60 when it set none) and pixel scale
+ * (the screen's when it set none), never exceeded — and the floors (a floor above its ceiling is
+ * the ceiling). `min_fps` 0 = no floor of the rate.
+ */
+public struct TrideAdaptationLimits {
+    public var maxFps: UInt32
+    public var minFps: UInt32
+    public var maxPixelScale: Float
+    public var minPixelScale: Float
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(maxFps: UInt32, minFps: UInt32, maxPixelScale: Float, minPixelScale: Float) {
+        self.maxFps = maxFps
+        self.minFps = minFps
+        self.maxPixelScale = maxPixelScale
+        self.minPixelScale = minPixelScale
+    }
+}
+
+
+
+extension TrideAdaptationLimits: Equatable, Hashable {
+    public static func ==(lhs: TrideAdaptationLimits, rhs: TrideAdaptationLimits) -> Bool {
+        if lhs.maxFps != rhs.maxFps {
+            return false
+        }
+        if lhs.minFps != rhs.minFps {
+            return false
+        }
+        if lhs.maxPixelScale != rhs.maxPixelScale {
+            return false
+        }
+        if lhs.minPixelScale != rhs.minPixelScale {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(maxFps)
+        hasher.combine(minFps)
+        hasher.combine(maxPixelScale)
+        hasher.combine(minPixelScale)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideAdaptationLimits: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideAdaptationLimits {
+        return
+            try TrideAdaptationLimits(
+                maxFps: FfiConverterUInt32.read(from: &buf), 
+                minFps: FfiConverterUInt32.read(from: &buf), 
+                maxPixelScale: FfiConverterFloat.read(from: &buf), 
+                minPixelScale: FfiConverterFloat.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TrideAdaptationLimits, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.maxFps, into: &buf)
+        FfiConverterUInt32.write(value.minFps, into: &buf)
+        FfiConverterFloat.write(value.maxPixelScale, into: &buf)
+        FfiConverterFloat.write(value.minPixelScale, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideAdaptationLimits_lift(_ buf: RustBuffer) throws -> TrideAdaptationLimits {
+    return try FfiConverterTypeTrideAdaptationLimits.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideAdaptationLimits_lower(_ value: TrideAdaptationLimits) -> RustBuffer {
+    return FfiConverterTypeTrideAdaptationLimits.lower(value)
 }
 
 
@@ -3156,6 +3502,91 @@ public func FfiConverterTypeTrideBuildInfo_lift(_ buf: RustBuffer) throws -> Tri
 #endif
 public func FfiConverterTypeTrideBuildInfo_lower(_ value: TrideBuildInfo) -> RustBuffer {
     return FfiConverterTypeTrideBuildInfo.lower(value)
+}
+
+
+/**
+ * The core's share of a level (`TrideScene::set_core_levers`, the host script's `coreLevers`).
+ */
+public struct TrideCoreLevers {
+    /**
+     * 60 Hz steps between evaluations of the scene's costliest cloners: 1 = every step, at most 4.
+     */
+    public var clonerStride: UInt8
+    /**
+     * Simpler effects: noise and Curl fields drop their finest octaves where those change the
+     * result by at most 5 % of its range, so the motion is a little smoother. A Curl cloud
+     * rebuilds its paths once when this turns on and once when it turns off.
+     */
+    public var simplerEffects: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * 60 Hz steps between evaluations of the scene's costliest cloners: 1 = every step, at most 4.
+         */clonerStride: UInt8, 
+        /**
+         * Simpler effects: noise and Curl fields drop their finest octaves where those change the
+         * result by at most 5 % of its range, so the motion is a little smoother. A Curl cloud
+         * rebuilds its paths once when this turns on and once when it turns off.
+         */simplerEffects: Bool) {
+        self.clonerStride = clonerStride
+        self.simplerEffects = simplerEffects
+    }
+}
+
+
+
+extension TrideCoreLevers: Equatable, Hashable {
+    public static func ==(lhs: TrideCoreLevers, rhs: TrideCoreLevers) -> Bool {
+        if lhs.clonerStride != rhs.clonerStride {
+            return false
+        }
+        if lhs.simplerEffects != rhs.simplerEffects {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(clonerStride)
+        hasher.combine(simplerEffects)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideCoreLevers: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideCoreLevers {
+        return
+            try TrideCoreLevers(
+                clonerStride: FfiConverterUInt8.read(from: &buf), 
+                simplerEffects: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TrideCoreLevers, into buf: inout [UInt8]) {
+        FfiConverterUInt8.write(value.clonerStride, into: &buf)
+        FfiConverterBool.write(value.simplerEffects, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideCoreLevers_lift(_ buf: RustBuffer) throws -> TrideCoreLevers {
+    return try FfiConverterTypeTrideCoreLevers.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideCoreLevers_lower(_ value: TrideCoreLevers) -> RustBuffer {
+    return FfiConverterTypeTrideCoreLevers.lower(value)
 }
 
 
@@ -4934,6 +5365,85 @@ public func FfiConverterTypeTrideFogOptions_lift(_ buf: RustBuffer) throws -> Tr
 #endif
 public func FfiConverterTypeTrideFogOptions_lower(_ value: TrideFogOptions) -> RustBuffer {
     return FfiConverterTypeTrideFogOptions.lower(value)
+}
+
+
+/**
+ * The view's frame counters since it took the scene, as the frame statistics give them (they only
+ * grow): wakes the background step was late for, vsyncs the main thread missed, frames the GPU
+ * dropped.
+ */
+public struct TrideFrameCounts {
+    public var stepsLate: UInt64
+    public var vsyncsMissed: UInt64
+    public var framesDroppedByGpu: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(stepsLate: UInt64, vsyncsMissed: UInt64, framesDroppedByGpu: UInt64) {
+        self.stepsLate = stepsLate
+        self.vsyncsMissed = vsyncsMissed
+        self.framesDroppedByGpu = framesDroppedByGpu
+    }
+}
+
+
+
+extension TrideFrameCounts: Equatable, Hashable {
+    public static func ==(lhs: TrideFrameCounts, rhs: TrideFrameCounts) -> Bool {
+        if lhs.stepsLate != rhs.stepsLate {
+            return false
+        }
+        if lhs.vsyncsMissed != rhs.vsyncsMissed {
+            return false
+        }
+        if lhs.framesDroppedByGpu != rhs.framesDroppedByGpu {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(stepsLate)
+        hasher.combine(vsyncsMissed)
+        hasher.combine(framesDroppedByGpu)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideFrameCounts: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideFrameCounts {
+        return
+            try TrideFrameCounts(
+                stepsLate: FfiConverterUInt64.read(from: &buf), 
+                vsyncsMissed: FfiConverterUInt64.read(from: &buf), 
+                framesDroppedByGpu: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TrideFrameCounts, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.stepsLate, into: &buf)
+        FfiConverterUInt64.write(value.vsyncsMissed, into: &buf)
+        FfiConverterUInt64.write(value.framesDroppedByGpu, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideFrameCounts_lift(_ buf: RustBuffer) throws -> TrideFrameCounts {
+    return try FfiConverterTypeTrideFrameCounts.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideFrameCounts_lower(_ value: TrideFrameCounts) -> RustBuffer {
+    return FfiConverterTypeTrideFrameCounts.lower(value)
 }
 
 
@@ -7707,7 +8217,7 @@ public struct TrideMutation {
      */
     public var pointer: String
     /**
-     * Typed payload — avoids JSON serialization overhead (OPT-4).
+     * Typed payload: the value as it is, with no JSON to parse.
      */
     public var typedValue: TrideTypedValue
 
@@ -7718,7 +8228,7 @@ public struct TrideMutation {
          * JSON Pointer (RFC 6901) into the glTF document.
          */pointer: String, 
         /**
-         * Typed payload — avoids JSON serialization overhead (OPT-4).
+         * Typed payload: the value as it is, with no JSON to parse.
          */typedValue: TrideTypedValue) {
         self.pointer = pointer
         self.typedValue = typedValue
@@ -9943,6 +10453,76 @@ public func FfiConverterTypeTrideSceneRecord_lower(_ value: TrideSceneRecord) ->
 
 
 /**
+ * The rule's answer: what to act on and what the band remembers (`memory` differs from
+ * `distance` only before layout).
+ */
+public struct TrideScreenPlace {
+    public var distance: TrideScreenDistance
+    public var memory: TrideScreenDistance?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(distance: TrideScreenDistance, memory: TrideScreenDistance?) {
+        self.distance = distance
+        self.memory = memory
+    }
+}
+
+
+
+extension TrideScreenPlace: Equatable, Hashable {
+    public static func ==(lhs: TrideScreenPlace, rhs: TrideScreenPlace) -> Bool {
+        if lhs.distance != rhs.distance {
+            return false
+        }
+        if lhs.memory != rhs.memory {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(distance)
+        hasher.combine(memory)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideScreenPlace: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideScreenPlace {
+        return
+            try TrideScreenPlace(
+                distance: FfiConverterTypeTrideScreenDistance.read(from: &buf), 
+                memory: FfiConverterOptionTypeTrideScreenDistance.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TrideScreenPlace, into buf: inout [UInt8]) {
+        FfiConverterTypeTrideScreenDistance.write(value.distance, into: &buf)
+        FfiConverterOptionTypeTrideScreenDistance.write(value.memory, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideScreenPlace_lift(_ buf: RustBuffer) throws -> TrideScreenPlace {
+    return try FfiConverterTypeTrideScreenPlace.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideScreenPlace_lower(_ value: TrideScreenPlace) -> RustBuffer {
+    return FfiConverterTypeTrideScreenPlace.lower(value)
+}
+
+
+/**
  * One part of a skin cut over 256 joints: an index range with its palette.
  */
 public struct TrideSkinPart {
@@ -11325,6 +11905,123 @@ public func FfiConverterTypeTrideVertexAttributes_lower(_ value: TrideVertexAttr
 
 
 /**
+ * A view's place: its rectangle in its window's coordinates and the window's size, in one unit.
+ */
+public struct TrideViewPlace {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+    public var windowWidth: Double
+    public var windowHeight: Double
+    /**
+     * Whether a pixel of the view shows after its parents' clips; `None` = the platform cannot
+     * tell, the rectangles decide.
+     */
+    public var shown: Bool?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(x: Double, y: Double, width: Double, height: Double, windowWidth: Double, windowHeight: Double, 
+        /**
+         * Whether a pixel of the view shows after its parents' clips; `None` = the platform cannot
+         * tell, the rectangles decide.
+         */shown: Bool?) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.windowWidth = windowWidth
+        self.windowHeight = windowHeight
+        self.shown = shown
+    }
+}
+
+
+
+extension TrideViewPlace: Equatable, Hashable {
+    public static func ==(lhs: TrideViewPlace, rhs: TrideViewPlace) -> Bool {
+        if lhs.x != rhs.x {
+            return false
+        }
+        if lhs.y != rhs.y {
+            return false
+        }
+        if lhs.width != rhs.width {
+            return false
+        }
+        if lhs.height != rhs.height {
+            return false
+        }
+        if lhs.windowWidth != rhs.windowWidth {
+            return false
+        }
+        if lhs.windowHeight != rhs.windowHeight {
+            return false
+        }
+        if lhs.shown != rhs.shown {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(x)
+        hasher.combine(y)
+        hasher.combine(width)
+        hasher.combine(height)
+        hasher.combine(windowWidth)
+        hasher.combine(windowHeight)
+        hasher.combine(shown)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideViewPlace: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideViewPlace {
+        return
+            try TrideViewPlace(
+                x: FfiConverterDouble.read(from: &buf), 
+                y: FfiConverterDouble.read(from: &buf), 
+                width: FfiConverterDouble.read(from: &buf), 
+                height: FfiConverterDouble.read(from: &buf), 
+                windowWidth: FfiConverterDouble.read(from: &buf), 
+                windowHeight: FfiConverterDouble.read(from: &buf), 
+                shown: FfiConverterOptionBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TrideViewPlace, into buf: inout [UInt8]) {
+        FfiConverterDouble.write(value.x, into: &buf)
+        FfiConverterDouble.write(value.y, into: &buf)
+        FfiConverterDouble.write(value.width, into: &buf)
+        FfiConverterDouble.write(value.height, into: &buf)
+        FfiConverterDouble.write(value.windowWidth, into: &buf)
+        FfiConverterDouble.write(value.windowHeight, into: &buf)
+        FfiConverterOptionBool.write(value.shown, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideViewPlace_lift(_ buf: RustBuffer) throws -> TrideViewPlace {
+    return try FfiConverterTypeTrideViewPlace.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideViewPlace_lower(_ value: TrideViewPlace) -> RustBuffer {
+    return FfiConverterTypeTrideViewPlace.lower(value)
+}
+
+
+/**
  * Vignette options.
  */
 public struct TrideVignetteOptions {
@@ -11634,6 +12331,280 @@ extension EvalDiagnosticKind: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
+ * Whether and how the scene lowers its load.
+ */
+
+public enum TrideAdaptation {
+    
+    /**
+     * Today's behaviour: nothing is lowered (the default).
+     */
+    case off
+    /**
+     * The policy picks the level from the signals `adapt` feeds.
+     */
+    case profile(profile: TrideAdaptationProfile
+    )
+    /**
+     * The host picks the level (debugging, an app that decides itself); `profile` orders the rungs.
+     */
+    case manual(profile: TrideAdaptationProfile, level: UInt8
+    )
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideAdaptation: FfiConverterRustBuffer {
+    typealias SwiftType = TrideAdaptation
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideAdaptation {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .off
+        
+        case 2: return .profile(profile: try FfiConverterTypeTrideAdaptationProfile.read(from: &buf)
+        )
+        
+        case 3: return .manual(profile: try FfiConverterTypeTrideAdaptationProfile.read(from: &buf), level: try FfiConverterUInt8.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TrideAdaptation, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .off:
+            writeInt(&buf, Int32(1))
+        
+        
+        case let .profile(profile):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeTrideAdaptationProfile.write(profile, into: &buf)
+            
+        
+        case let .manual(profile,level):
+            writeInt(&buf, Int32(3))
+            FfiConverterTypeTrideAdaptationProfile.write(profile, into: &buf)
+            FfiConverterUInt8.write(level, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideAdaptation_lift(_ buf: RustBuffer) throws -> TrideAdaptation {
+    return try FfiConverterTypeTrideAdaptation.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideAdaptation_lower(_ value: TrideAdaptation) -> RustBuffer {
+    return FfiConverterTypeTrideAdaptation.lower(value)
+}
+
+
+
+extension TrideAdaptation: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * The order the rungs come on in: which cost the eye least first.
+ */
+
+public enum TrideAdaptationProfile {
+    
+    /**
+     * The owner's order: rate, sharpness, cloners, effects.
+     */
+    case balanced
+    /**
+     * Sharpness last (text and fine detail): rate, cloners, effects, sharpness.
+     */
+    case sharp
+    /**
+     * Rate last (scenes under a finger): sharpness, cloners, effects, rate.
+     */
+    case smooth
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideAdaptationProfile: FfiConverterRustBuffer {
+    typealias SwiftType = TrideAdaptationProfile
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideAdaptationProfile {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .balanced
+        
+        case 2: return .sharp
+        
+        case 3: return .smooth
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TrideAdaptationProfile, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .balanced:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .sharp:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .smooth:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideAdaptationProfile_lift(_ buf: RustBuffer) throws -> TrideAdaptationProfile {
+    return try FfiConverterTypeTrideAdaptationProfile.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideAdaptationProfile_lower(_ value: TrideAdaptationProfile) -> RustBuffer {
+    return FfiConverterTypeTrideAdaptationProfile.lower(value)
+}
+
+
+
+extension TrideAdaptationProfile: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * Why the level is what it is.
+ */
+
+public enum TrideAdaptationReason {
+    
+    /**
+     * Level 0.
+     */
+    case none
+    case heat
+    /**
+     * Frame losses on the CPU side (late steps, missed vsyncs), on the GPU side, or on both.
+     */
+    case cpu
+    case gpu
+    case losses
+    case manual
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideAdaptationReason: FfiConverterRustBuffer {
+    typealias SwiftType = TrideAdaptationReason
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideAdaptationReason {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .none
+        
+        case 2: return .heat
+        
+        case 3: return .cpu
+        
+        case 4: return .gpu
+        
+        case 5: return .losses
+        
+        case 6: return .manual
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TrideAdaptationReason, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .none:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .heat:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .cpu:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .gpu:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .losses:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .manual:
+            writeInt(&buf, Int32(6))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideAdaptationReason_lift(_ buf: RustBuffer) throws -> TrideAdaptationReason {
+    return try FfiConverterTypeTrideAdaptationReason.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideAdaptationReason_lower(_ value: TrideAdaptationReason) -> RustBuffer {
+    return FfiConverterTypeTrideAdaptationReason.lower(value)
+}
+
+
+
+extension TrideAdaptationReason: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
  * Anti-aliasing method applied in post-processing.
  */
 
@@ -11768,6 +12739,80 @@ public func FfiConverterTypeTrideAudioKind_lower(_ value: TrideAudioKind) -> Rus
 
 
 extension TrideAudioKind: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * Where the frame is lost, as the losses of the last 2 s show it.
+ */
+
+public enum TrideBottleneck {
+    
+    case unseen
+    case cpu
+    case gpu
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideBottleneck: FfiConverterRustBuffer {
+    typealias SwiftType = TrideBottleneck
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideBottleneck {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unseen
+        
+        case 2: return .cpu
+        
+        case 3: return .gpu
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TrideBottleneck, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .unseen:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .cpu:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .gpu:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideBottleneck_lift(_ buf: RustBuffer) throws -> TrideBottleneck {
+    return try FfiConverterTypeTrideBottleneck.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideBottleneck_lower(_ value: TrideBottleneck) -> RustBuffer {
+    return FfiConverterTypeTrideBottleneck.lower(value)
+}
+
+
+
+extension TrideBottleneck: Equatable, Hashable {}
 
 
 
@@ -12074,6 +13119,95 @@ extension TrideError: Foundation.LocalizedError {
         String(reflecting: self)
     }
 }
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * The device's heat as its thermal API says it: iOS `thermalState`; Android's headroom (status as
+ * confirmation) mapped by the bridge; `Unknown` where the platform has none (frame losses only).
+ */
+
+public enum TrideHeat {
+    
+    case unknown
+    case nominal
+    case fair
+    case serious
+    case critical
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideHeat: FfiConverterRustBuffer {
+    typealias SwiftType = TrideHeat
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideHeat {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unknown
+        
+        case 2: return .nominal
+        
+        case 3: return .fair
+        
+        case 4: return .serious
+        
+        case 5: return .critical
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TrideHeat, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .nominal:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .fair:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .serious:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .critical:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideHeat_lift(_ buf: RustBuffer) throws -> TrideHeat {
+    return try FfiConverterTypeTrideHeat.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideHeat_lower(_ value: TrideHeat) -> RustBuffer {
+    return FfiConverterTypeTrideHeat.lower(value)
+}
+
+
+
+extension TrideHeat: Equatable, Hashable {}
+
+
 
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
@@ -12398,6 +13532,89 @@ public func FfiConverterTypeTrideQualityPreset_lower(_ value: TrideQualityPreset
 
 
 extension TrideQualityPreset: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * Where a view stands from the screen.
+ */
+
+public enum TrideScreenDistance {
+    
+    /**
+     * A pixel of the view shows (or it has no place yet and the platform cannot say it hides).
+     */
+    case onScreen
+    /**
+     * Within a screen of the window's edge.
+     */
+    case near
+    /**
+     * Further, or out of any window.
+     */
+    case far
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideScreenDistance: FfiConverterRustBuffer {
+    typealias SwiftType = TrideScreenDistance
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideScreenDistance {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .onScreen
+        
+        case 2: return .near
+        
+        case 3: return .far
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TrideScreenDistance, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .onScreen:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .near:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .far:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideScreenDistance_lift(_ buf: RustBuffer) throws -> TrideScreenDistance {
+    return try FfiConverterTypeTrideScreenDistance.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideScreenDistance_lower(_ value: TrideScreenDistance) -> RustBuffer {
+    return FfiConverterTypeTrideScreenDistance.lower(value)
+}
+
+
+
+extension TrideScreenDistance: Equatable, Hashable {}
 
 
 
@@ -13457,6 +14674,30 @@ fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeTrideAdaptationDecision: FfiConverterRustBuffer {
+    typealias SwiftType = TrideAdaptationDecision?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeTrideAdaptationDecision.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeTrideAdaptationDecision.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeTrideBounds: FfiConverterRustBuffer {
     typealias SwiftType = TrideBounds?
 
@@ -13961,6 +15202,30 @@ fileprivate struct FfiConverterOptionTypeTrideSceneRecord: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeTrideScreenPlace: FfiConverterRustBuffer {
+    typealias SwiftType = TrideScreenPlace?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeTrideScreenPlace.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeTrideScreenPlace.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeTrideSkyMap: FfiConverterRustBuffer {
     typealias SwiftType = TrideSkyMap?
 
@@ -14073,6 +15338,54 @@ fileprivate struct FfiConverterOptionTypeTrideVertexAttributes: FfiConverterRust
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeTrideVertexAttributes.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeTrideViewPlace: FfiConverterRustBuffer {
+    typealias SwiftType = TrideViewPlace?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeTrideViewPlace.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeTrideViewPlace.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeTrideScreenDistance: FfiConverterRustBuffer {
+    typealias SwiftType = TrideScreenDistance?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeTrideScreenDistance.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeTrideScreenDistance.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -14953,6 +16266,17 @@ fileprivate struct FfiConverterDictionaryStringTypeTrideValue: FfiConverterRustB
     }
 }
 /**
+ * The pixel scale the sharpness rung brings a view to when the app sets no floor:
+ * half the screen's scale, never below 1 — 1.5 on a 3x screen, 1 on a 2x one, none on a 1x one.
+ */
+public func adaptationPixelScaleFloor(screenScale: Float) -> Float {
+    return try!  FfiConverterFloat.lift(try! rustCall() {
+    uniffi_tride_ffi_fn_func_adaptation_pixel_scale_floor(
+        FfiConverterFloat.lower(screenScale),$0
+    )
+})
+}
+/**
  * This runtime's build — `TrideKitScene.buildInfo` shows it on Apple platforms and Android.
  */
 public func buildInfo() -> TrideBuildInfo {
@@ -15029,6 +16353,18 @@ public func quatToEuler(q: [Double], order: String) -> [Double] {
 })
 }
 /**
+ * The distance of the view at `view` (`None` = out of any window) after `last`, the answer of
+ * this view's previous call (`None` = the first call) — the core's rule for every host.
+ */
+public func screenPlace(last: TrideScreenPlace?, view: TrideViewPlace?) -> TrideScreenPlace {
+    return try!  FfiConverterTypeTrideScreenPlace.lift(try! rustCall() {
+    uniffi_tride_ffi_fn_func_screen_place(
+        FfiConverterOptionTypeTrideScreenPlace.lower(last),
+        FfiConverterOptionTypeTrideViewPlace.lower(view),$0
+    )
+})
+}
+/**
  * The core's degrade notices (`warn_once!`, each once per process) raised since the last call, in
  * the order raised. A bridge calls it after each tick and load, outside any scene call, and writes
  * them to its own log and diagnostics; from the first call on, `tride-ffi` writes no notice to the
@@ -15069,6 +16405,9 @@ private var initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_tride_ffi_checksum_func_adaptation_pixel_scale_floor() != 3444) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_tride_ffi_checksum_func_build_info() != 23486) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -15087,6 +16426,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_func_quat_to_euler() != 49064) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_tride_ffi_checksum_func_screen_place() != 25970) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_tride_ffi_checksum_func_take_core_notices() != 50196) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -15094,6 +16436,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_active_camera() != 58061) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_tride_ffi_checksum_method_tridescene_adapt() != 24906) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_tride_ffi_checksum_method_tridescene_adaptation_decision() != 19235) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_advance() != 39443) {
@@ -15261,6 +16609,12 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_method_tridescene_seal_inputs() != 23511) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_tride_ffi_checksum_method_tridescene_set_adaptation() != 16430) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_tride_ffi_checksum_method_tridescene_set_adaptation_limits() != 13017) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_tride_ffi_checksum_method_tridescene_set_audio_time() != 47024) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -15268,6 +16622,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_set_changed_only() != 20563) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_tride_ffi_checksum_method_tridescene_set_core_levers() != 29463) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_set_draw_visibility() != 12155) {
@@ -15279,7 +16636,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_method_tridescene_set_inputs_json() != 64079) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_method_tridescene_set_viewport() != 28948) {
+    if (uniffi_tride_ffi_checksum_method_tridescene_set_viewport() != 49384) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_subscribe_events() != 31122) {

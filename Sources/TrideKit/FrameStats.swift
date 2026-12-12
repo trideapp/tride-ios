@@ -1,9 +1,12 @@
 /// Frame statistics a host reads from its scene (`TrideKitScene.frameStats()`): what the view the scene is shown
 /// in drew, what Filament skipped because the GPU was behind, how late the main thread woke the view, how often the
-/// background step was not ready, and the GPU time and dynamic resolution scale Filament reports.
+/// background step was not ready, the GPU time and dynamic resolution scale Filament reports, the GPU time of each
+/// frame and the core's tick time added up, and where the adaptive-load policy stands.
 ///
 /// ## Public API
 /// - `TrideFrameStats` — the numbers, the same fields and meaning as the Android bridge's.
+/// - `TrideKitAdaptationReason`, `TrideKitBottleneck` — why the policy's level is what it is, and the side the
+///   frame losses show (`TrideKitScene+Adaptation.swift`).
 ///
 /// ## Non-obvious constraints
 /// - The counts live in the view's bridge (`FilamentBridge.frameCounts`) and start at zero whenever a scene
@@ -14,7 +17,11 @@
 ///   and a low rate are on time by construction; a view with nothing to draw counts nothing.
 /// - `gpuMillis` is the GPU time at the clock the GPU ran at: it can fall while the frame rate falls, and on the
 ///   shared engine the view drawn second carries its neighbour's work. It is no measure of spare capacity.
-/// - Counting costs a few integer additions a frame; the GPU time and the scale are read when the host asks.
+/// - `gpuFramesTimed` / `gpuMillisTotal`: the view reads Filament's frame history after each frame drawn; a
+///   frame's time arrives two or more frames late, so a window's last frames count in the next one, and a view
+///   that stopped drawing shows its last frames when it draws again.
+/// - Counting costs a few integer additions a frame and one read of Filament's frame history; `gpuMillis` and
+///   the scale are read when the host asks.
 
 import Foundation
 
@@ -41,6 +48,27 @@ public struct TrideFrameStats: Equatable, Sendable {
     public let resolutionScaleX: Float
     /// The same for the height.
     public let resolutionScaleY: Float
+    /// The adaptive-load level the scene draws at (`TrideKitScene.adaptation`): 0 = nothing lowered, always 0
+    /// while adaptation is off.
+    public let adaptationLevel: Int
+    /// Why the level is what it is: `.none` at level 0.
+    public let adaptationReason: TrideKitAdaptationReason
+    /// The side the frame losses of the last 2 s show, as the policy last saw them; `.unseen` while adaptation
+    /// is off (nothing is fed then) or no side loses alone.
+    public let bottleneck: TrideKitBottleneck
+    /// Frames of this view Filament timed on the GPU, each once (its `FrameInfo.gpuFrameDuration` above 0).
+    public let gpuFramesTimed: Int
+    /// The GPU time of those frames added up, in ms; `nil` until one was timed, and always on a backend that
+    /// times none. The mean GPU time of a frame over a window is the difference of two reads over the
+    /// difference of `gpuFramesTimed` (none when that is 0). The same caveats as `gpuMillis`: the time at the
+    /// clock the GPU ran at, and the view drawn second on the shared engine carries its neighbour's work.
+    public let gpuMillisTotal: Double?
+    /// Ticks of the scene's loop that reached this view: with `tickMode` `.background` each frame the
+    /// background step finished and the view applied (a failed tick counts with 0 ms), with `.mainThread` each
+    /// tick of a wake. `tickOnce`, `advance` and `reset` are not counted.
+    public let ticks: Int
+    /// The time the core spent in those ticks, in ms, by the clock, on the thread that ran them.
+    public let tickMillis: Double
 
     public init(
         framesDrawn: Int,
@@ -50,7 +78,14 @@ public struct TrideFrameStats: Equatable, Sendable {
         gpuMillis: Double?,
         targetFrameMillis: Double,
         resolutionScaleX: Float,
-        resolutionScaleY: Float
+        resolutionScaleY: Float,
+        adaptationLevel: Int = 0,
+        adaptationReason: TrideKitAdaptationReason = .none,
+        bottleneck: TrideKitBottleneck = .unseen,
+        gpuFramesTimed: Int = 0,
+        gpuMillisTotal: Double? = nil,
+        ticks: Int = 0,
+        tickMillis: Double = 0
     ) {
         self.framesDrawn = framesDrawn
         self.framesDroppedByGpu = framesDroppedByGpu
@@ -60,5 +95,36 @@ public struct TrideFrameStats: Equatable, Sendable {
         self.targetFrameMillis = targetFrameMillis
         self.resolutionScaleX = resolutionScaleX
         self.resolutionScaleY = resolutionScaleY
+        self.adaptationLevel = adaptationLevel
+        self.adaptationReason = adaptationReason
+        self.bottleneck = bottleneck
+        self.gpuFramesTimed = gpuFramesTimed
+        self.gpuMillisTotal = gpuMillisTotal
+        self.ticks = ticks
+        self.tickMillis = tickMillis
     }
+}
+
+/// Why the adaptive-load level is what it is (`TrideFrameStats.adaptationReason`).
+public enum TrideKitAdaptationReason: String, Sendable, Equatable {
+    /// Level 0: nothing lowered.
+    case none
+    /// The device's heat (`ProcessInfo.thermalState`).
+    case heat
+    /// Frame losses on the CPU side (late background steps, missed vsyncs), on the GPU side, or on both.
+    case cpu
+    case gpu
+    case losses
+    /// The app's level (`TrideKitScene.adaptationLevel`).
+    case manual
+}
+
+/// The side the frame losses show (`TrideFrameStats.bottleneck`).
+public enum TrideKitBottleneck: String, Sendable, Equatable {
+    /// No losses, or both sides lose.
+    case unseen
+    /// Late background steps or missed vsyncs: the scene's logic or the main thread.
+    case cpu
+    /// Frames the GPU dropped.
+    case gpu
 }

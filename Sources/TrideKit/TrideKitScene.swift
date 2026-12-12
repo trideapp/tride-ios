@@ -152,7 +152,7 @@ public struct TrideKitStateChange: Sendable, Equatable, CustomStringConvertible 
 /// Token of one `subscribeEvents` / `subscribeStateChanges` registration — pass it to
 /// `TrideKitScene.unsubscribe(_:)`.
 public struct TrideKitSubscription: Hashable, Sendable {
-    fileprivate let id: UInt64
+    let id: UInt64
 }
 
 /// A scene event or a layer's transition, as the tick raised it.
@@ -268,6 +268,11 @@ public final class TrideKitScene {
 
     @ObservationIgnored
     private weak var bridge: FilamentBridge?
+    /// The bridge of the view showing the scene, `nil` once disposed (the adaptive-load feed's counters).
+    var attachedBridge: FilamentBridge? { bridge.flatMap { $0.isDisposed ? nil : $0 } }
+    /// The adaptive-load policy's state (`TrideKitScene+Adaptation`).
+    @ObservationIgnored
+    let adaptationFeed = AdaptationFeed()
     /// The view's size in points for the pointer; `.zero` until the view reports it. Observable.
     public private(set) var viewportSize: CGSize = .zero
     /// What the last `set_viewport` carried: a tick sends it again only when the view or its camera moved.
@@ -864,6 +869,7 @@ public final class TrideKitScene {
         eventHandlers.removeAll { $0.id == subscription.id }
         stateHandlers.removeAll { $0.id == subscription.id }
         diagnosticHandlers.removeAll { $0.id == subscription.id }
+        adaptationFeed.handlers.removeAll { $0.id == subscription.id }
     }
 
     /// Start the CADisplayLink tick loop. Idempotent — re-calling while
@@ -1129,7 +1135,8 @@ public final class TrideKitScene {
     ///
     /// `complete`: the core hands out its whole frame (after a reset) — see `PointerDispatcher`.
     /// `holdSignals`: the step's signals wait for the next step's delivery (`heldSignals`).
-    private func tickAndDispatch(dtMs: Float, complete: Bool = false, holdSignals: Bool = false) {
+    /// `countsTick`: a tick of the loop on the main thread, counted in the view's `frameStats`.
+    private func tickAndDispatch(dtMs: Float, complete: Bool = false, holdSignals: Bool = false, countsTick: Bool = false) {
         tickCount += 1
         // The trunks the previous tick re-evaluated get their meshes now (PointerDispatcher).
         if let bridge, dispatcher.flushDeferredTrunks(into: bridge) { bridge.setNeedsRender() }
@@ -1140,7 +1147,11 @@ public final class TrideKitScene {
         let result: TickResult
         do {
             let interval = signposts.beginInterval("tick")
-            defer { signposts.endInterval("tick", interval) }
+            let start = DispatchTime.now().uptimeNanoseconds
+            defer {
+                signposts.endInterval("tick", interval)
+                if countsTick { bridge?.countTick(nanoseconds: DispatchTime.now().uptimeNanoseconds - start) }
+            }
             result = try trideScene.tick(dtMs: dtMs)
         } catch {
             note(TrideKitDiagnostic(kind: .runtime, subject: "tick", message: error.localizedDescription))
@@ -1164,6 +1175,7 @@ public final class TrideKitScene {
         }
         // A paused scene (a single `tickOnce`) has no next tick to wait for.
         if !isPlaying, let bridge, dispatcher.flushDeferredTrunks(into: bridge) { bridge.setNeedsRender() }
+        adaptationFrameApplied()
         if holdSignals {
             heldSignals += signals.drain()
             deliverDiagnostics()
@@ -1181,7 +1193,8 @@ public final class TrideKitScene {
     /// hands its time to the next one (TickClock's cap of two steps). On the main thread: today's step.
     func wake(dtMs: Float) {
         guard tickMode == .background else {
-            tickAndDispatch(dtMs: dtMs)
+            feedAdaptation(dtMs: dtMs)
+            tickAndDispatch(dtMs: dtMs, countsTick: true)
             return
         }
         preparation.wakes += 1
@@ -1198,6 +1211,8 @@ public final class TrideKitScene {
         let cap = 2 * (tickDriver?.maxStepMs ?? TickClock.maxFrameMs)
         let step = min(dtMs + carriedMs, cap)
         carriedMs = 0
+        // The adaptive-load feed is this tick's input: before the seal.
+        feedAdaptation(dtMs: step)
         submit(dtMs: step)
     }
 
@@ -1227,6 +1242,7 @@ public final class TrideKitScene {
         preparation.applied += 1
         preparation.tickNs += frame.tickNs
         preparation.pullNs += frame.pullNs
+        bridge?.countTick(nanoseconds: frame.tickNs)
         guard let result = frame.result else {
             note(TrideKitDiagnostic(
                 kind: .runtime, subject: "tick", message: frame.failure?.localizedDescription ?? "no tick result"))
@@ -1250,6 +1266,7 @@ public final class TrideKitScene {
         preparation.misses += frame.pulls.misses
         preparation.applyNs += DispatchTime.now().uptimeNanoseconds - start
         deliverSignals(frame.signals)
+        adaptationFrameApplied()
     }
 
     /// The frame in flight, waited for and applied now — before a synchronous step (`tickOnce`,
@@ -1291,9 +1308,11 @@ public final class TrideKitScene {
 
     /// The frames of the view the scene is shown in, counted since that view took the scene: drawn,
     /// skipped by Filament because the GPU was behind, display periods the main thread came late by,
-    /// wakes the background step was not ready for, the GPU time of the last frame Filament timed and
+    /// wakes the background step was not ready for, the GPU time of the last frame Filament timed, the
+    /// frames it timed with their GPU time added up, the scene's ticks with the core's time in them, and
     /// the dynamic resolution scale. `nil` while no view shows the scene (its view went). The counters
-    /// only grow: take the difference of two reads over the window you want, and lower quality
+    /// only grow: take the difference of two reads over the window you want (the mean GPU time of a
+    /// frame is the difference of `gpuMillisTotal` over that of `gpuFramesTimed`), and lower quality
     /// (`pixelScale`, `preferredFPS`, render knobs) when `framesDroppedByGpu` (the GPU is behind) or
     /// `vsyncsMissed` (the main thread is) grow, or turn on dynamic resolution and let Filament do it.
     /// Not on `gpuMillis`: the GPU's clock follows the load, so the time falls when the GPU speeds up,
@@ -1306,6 +1325,7 @@ public final class TrideKitScene {
         let counts = bridge.frameCounts
         let scale = bridge.lastDynamicResolutionScale
         let refresh = bridge.displayRefreshRate > 0 ? bridge.displayRefreshRate : 60
+        let adaptation = adaptationStats
         return TrideFrameStats(
             framesDrawn: Int(counts.framesDrawn),
             framesDroppedByGpu: Int(counts.framesDroppedByGpu),
@@ -1314,7 +1334,14 @@ public final class TrideKitScene {
             gpuMillis: bridge.lastGpuFrameMilliseconds?.doubleValue,
             targetFrameMillis: 1000 * Double(bridge.frameInterval) / refresh,
             resolutionScaleX: Float(scale.width),
-            resolutionScaleY: Float(scale.height)
+            resolutionScaleY: Float(scale.height),
+            adaptationLevel: adaptation.level,
+            adaptationReason: adaptation.reason,
+            bottleneck: adaptation.bottleneck,
+            gpuFramesTimed: Int(counts.gpuFramesTimed),
+            gpuMillisTotal: counts.gpuFramesTimed > 0 ? Double(counts.gpuNanosecondsTotal) / 1e6 : nil,
+            ticks: Int(counts.ticks),
+            tickMillis: Double(counts.tickNanoseconds) / 1e6
         )
     }
 
@@ -1346,7 +1373,7 @@ public final class TrideKitScene {
         }
     }
 
-    private func makeSubscription() -> TrideKitSubscription {
+    func makeSubscription() -> TrideKitSubscription {
         defer { nextSubscriptionId += 1 }
         return TrideKitSubscription(id: nextSubscriptionId)
     }

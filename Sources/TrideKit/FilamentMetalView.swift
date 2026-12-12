@@ -165,7 +165,7 @@ import TrideKitFilamentBridge
         func draw(_ view: PointerMTKView, lateVsyncs: Int) {
             drawCallbacks += 1
             guard let bridge else { return }
-            drawFrame(bridge, at: Self.distance(of: view), scene: view.scene, stale: layerShrunk, lateVsyncs: lateVsyncs) {
+            drawFrame(bridge, at: distance(of: view), scene: view.scene, stale: layerShrunk, lateVsyncs: lateVsyncs) {
                 takeDrawableSize(view, bridge)
                 handPace(view, bridge)
             }
@@ -198,6 +198,32 @@ import TrideKitFilamentBridge
             handPace(screenMaximum: screen.maximumFramesPerSecond, phoneHeldAt60: Self.phoneHeldAt60, bridge)
         }
 
+        /// The scene's adaptive-load policy decided anew: the view's draw rate, the scene's wakes and the
+        /// drawable's scale follow (`adaptationChanged`).
+        @MainActor
+        override func adaptationChanged() {
+            guard let view = view as? PointerMTKView else { return }
+            view.drawRate = applyRenderRate(requestedFPS, scene: view.scene)
+            applyPixelScale(requestedPixelScale, to: view, scene: view.scene)
+        }
+
+        /// A policy's scale was set on the view: back to `nil`, the view returns to its screen's.
+        private var scaleAdapted = false
+
+        /// The view's pixel scale — its own (`nil` = left to UIKit: the screen's) or the scene's policy's.
+        @MainActor
+        func applyPixelScale(_ requested: CGFloat?, to view: MTKView, scene: TrideKitScene?) {
+            let windowScale = view.window?.screen.scale ?? view.traitCollection.displayScale
+            let screen = windowScale > 0 ? windowScale : view.contentScaleFactor
+            let target = pixelScale(requested, screenScale: screen, scene: scene)
+            if let target {
+                if view.contentScaleFactor != target { view.contentScaleFactor = target }
+            } else if scaleAdapted, view.contentScaleFactor != screen {
+                view.contentScaleFactor = screen
+            }
+            scaleAdapted = scene?.adaptedPixelScale != nil
+        }
+
         /// An iPhone app draws at most 60 a second unless its Info.plist opts out.
         @MainActor private static let phoneHeldAt60: Bool = {
             UIDevice.current.userInterfaceIdiom == .phone
@@ -224,11 +250,13 @@ import TrideKitFilamentBridge
             }
         }
 
-        /// The view's frame in its window against the window's bounds (the screen it shows on).
+        /// The view's frame in its window against the window's bounds (the screen it shows on); UIKit
+        /// gives no verdict on its parents' clips.
         @MainActor
-        private static func distance(of view: MTKView) -> ScreenDistance {
-            guard let window = view.window else { return .far }
-            return ScreenDistance.of(frame: view.convert(view.bounds, to: nil), screen: window.bounds)
+        private func distance(of view: MTKView) -> ScreenDistance {
+            place(view.window.map {
+                ScreenDistance.place(frame: view.convert(view.bounds, to: nil), screen: $0.bounds, shown: nil)
+            })
         }
     }
 
@@ -254,7 +282,7 @@ import TrideKitFilamentBridge
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .depth32Float
         view.isOpaque = true
-        if let pixelScale { view.contentScaleFactor = pixelScale }
+        context.coordinator.applyPixelScale(pixelScale, to: view, scene: scene)
 
         guard let metalLayer = view.layer as? CAMetalLayer else {
             preconditionFailure("MTKView must be backed by CAMetalLayer")
@@ -286,7 +314,7 @@ import TrideKitFilamentBridge
         context.coordinator.renderPolicy = renderPolicy
         applyRenderRate(to: uiView, context.coordinator)
         handRenderOverrides(context.coordinator)
-        if let pixelScale, uiView.contentScaleFactor != pixelScale { uiView.contentScaleFactor = pixelScale }
+        context.coordinator.applyPixelScale(pixelScale, to: uiView, scene: scene)
         if let view = uiView as? PointerMTKView {
             if view.scene !== scene { view.scene = scene }
             if view.handlesTouches != handlesTouches { view.handlesTouches = handlesTouches }

@@ -91,7 +91,7 @@ import TrideKitFilamentBridge
         func draw(_ view: SceneMetalNSView, lateVsyncs: Int = 0) {
             drawCallbacks += 1
             guard let bridge else { return }
-            drawFrame(bridge, at: view.screenDistance, scene: view.scene, stale: false, lateVsyncs: lateVsyncs) {
+            drawFrame(bridge, at: place(view.viewPlace), scene: view.scene, stale: false, lateVsyncs: lateVsyncs) {
                 let screen = view.window?.screen ?? NSScreen.main
                 handPace(screenMaximum: screen?.maximumFramesPerSecond ?? 60, phoneHeldAt60: false, bridge)
             }
@@ -101,6 +101,23 @@ import TrideKitFilamentBridge
         func resize(_ size: CGSize) {
             bridge?.resize(size)
         }
+
+        /// The scene's adaptive-load policy decided anew: the view's draw rate, the scene's wakes and the
+        /// drawable's scale follow (`adaptationChanged`).
+        @MainActor
+        override func adaptationChanged() {
+            guard let view else { return }
+            view.drawRate = applyRenderRate(requestedFPS, scene: view.scene)
+            applyPixelScale(requestedPixelScale, to: view, scene: view.scene)
+        }
+
+        /// The view's pixel scale — its own (`nil` = the window's backing scale) or the scene's policy's.
+        @MainActor
+        func applyPixelScale(_ requested: CGFloat?, to view: SceneMetalNSView, scene: TrideKitScene?) {
+            let screen = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+            let target = pixelScale(requested, screenScale: screen, scene: scene)
+            if view.pixelScale != target { view.pixelScale = target }
+        }
     }
 
     public func makeCoordinator() -> Coordinator { Coordinator() }
@@ -109,10 +126,10 @@ import TrideKitFilamentBridge
         let view = SceneMetalNSView(frame: .zero)
         view.handlesTouches = handlesTouches
         view.scene = scene
-        view.pixelScale = pixelScale
         context.coordinator.renderPolicy = renderPolicy
         context.coordinator.view = view
         view.coordinator = context.coordinator
+        context.coordinator.applyPixelScale(pixelScale, to: view, scene: scene)
         applyRenderRate(to: view, context.coordinator)
         handRenderOverrides(context.coordinator)
 
@@ -134,7 +151,7 @@ import TrideKitFilamentBridge
         context.coordinator.renderPolicy = renderPolicy
         applyRenderRate(to: nsView, context.coordinator)
         handRenderOverrides(context.coordinator)
-        if nsView.pixelScale != pixelScale { nsView.pixelScale = pixelScale }
+        context.coordinator.applyPixelScale(pixelScale, to: nsView, scene: scene)
         if nsView.scene !== scene { nsView.scene = scene }
         if nsView.handlesTouches != handlesTouches { nsView.handlesTouches = handlesTouches }
         loadSceneIfNeeded(context.coordinator, view: nsView)
@@ -285,14 +302,19 @@ final class SceneMetalNSView: NSView {
         startDrawing()
     }
 
-    /// Where the view stands: on screen, near (in a window that shows nowhere now) or far (no window).
-    var screenDistance: ScreenDistance {
-        guard let window else { return .far }
-        if isHiddenOrHasHiddenAncestor || NSApp?.isHidden == true || !window.occlusionState.contains(.visible) {
-            return .near
+    /// The view's place for the core's rule (`screenPlace`): its frame in the window's content against the
+    /// content's bounds; hidden (the view or an ancestor, the app, a window that shows nowhere now) the
+    /// platform's verdict is «no pixel shows»; `nil` out of a window.
+    var viewPlace: TrideViewPlace? {
+        guard let window else { return nil }
+        let hidden = isHiddenOrHasHiddenAncestor || NSApp?.isHidden == true || !window.occlusionState.contains(.visible)
+        let shown: Bool? = hidden ? false : nil
+        guard let content = window.contentView else {
+            return ScreenDistance.place(frame: convert(bounds, to: nil), screen: .zero, shown: shown)
         }
-        guard let content = window.contentView else { return .onScreen }
-        return ScreenDistance.of(frame: convert(bounds, to: nil), screen: content.convert(content.bounds, to: nil))
+        return ScreenDistance.place(
+            frame: convert(bounds, to: nil), screen: content.convert(content.bounds, to: nil), shown: shown
+        )
     }
 
     private func startDrawing() {
