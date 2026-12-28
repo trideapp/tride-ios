@@ -325,6 +325,14 @@ final class SceneMetalNSView: NSView {
         link.add(to: .main, forMode: .common)
         drawLink = link
         drawPacer.reset()
+        tellDisplayFrame(CACurrentMediaTime())
+    }
+
+    /// The display's clock for the scene's share of a frame, on the executor's path alone.
+    private func tellDisplayFrame(_ timestamp: CFTimeInterval) {
+        guard let scene, scene.drawsThroughFrameExecutor else { return }
+        let screen = window?.screen ?? NSScreen.main
+        scene.displayFrame(at: timestamp, refreshRate: Double(screen?.maximumFramesPerSecond ?? 60))
     }
 
     /// The link stops (the view left its window or is dismantled); the scene stays.
@@ -334,6 +342,7 @@ final class SceneMetalNSView: NSView {
     }
 
     @objc private func displayFrame(_ link: CADisplayLink) {
+        tellDisplayFrame(link.timestamp)
         let displayHz = coordinator?.displayRefreshRate ?? 60
         guard drawPacer.admit(link.timestamp, linkPeriod: link.targetTimestamp - link.timestamp, displayHz: displayHz) else { return }
         coordinator?.draw(self, lateVsyncs: drawPacer.lateVsyncs)

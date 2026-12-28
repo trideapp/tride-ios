@@ -42,7 +42,7 @@ Loading throws `TrideError`:
 | `scroll(offset:extent:sceneTop:sceneHeight:)`, `dragAxes()` | report the scroll view as it moves; ask which swipes the scene's own drags claim — same section |
 | `subscribeEvents(_:)` | the scene's events (`TrideKitEvent`: `name`, `payload: [String: TrideValue]`), on the main thread, in the frame that shows what the same step changed |
 | `subscribeStateChanges(_:)` | state transitions per layer (`TrideKitStateChange`) |
-| `subscribeDiagnostics(_:)` | problems the scene runs into (`TrideKitDiagnostic`: `kind` — `evaluation` / `load` / `pointer` / `runtime`, `subject`, `message`), each once, after the tick that met it |
+| `subscribeDiagnostics(_:)` | problems the scene runs into (`TrideKitDiagnostic`: `kind` — `evaluation` / `load` / `runtime`, `subject`, `message`, and `code` where the problem has a name — see "Problem codes"), each once, after the tick that met it. The kind `pointer` stays in the enum and is not sent any more |
 | `currentState()` | the current state of the last layer (the runtime's main one) |
 | `currentState(ofLayer:)`, `layerCount`, `layerName(at:)` | where each layer of the state machine is now |
 | `reset()` | back to how the scene loaded — initial states, every input at its default (what `setBinding` and `setInputs` wrote included), the glTF pose — plus one zero-time step, so the initial `onEnter` events arrive again. A trigger named `reset` is an ordinary trigger: `trigger("reset")` |
@@ -59,6 +59,32 @@ the scene never cuts or clamps a value:
 
 The limits are in `inputsJSON()`. The names an app needs are easiest to check once after loading —
 `validateBindings`.
+
+### Problem codes
+
+`TrideKitDiagnostic.code` names a problem where it has a name, the same on Android and the web, so
+an app tells problems apart without reading the message (its words may change between releases);
+`nil` for the rest:
+
+```swift
+scene.subscribeDiagnostics { problem in
+    if problem.code == "material.glass-simplified" { report(problem.subject) }
+}
+```
+
+| `code` | What | `subject` |
+|---|---|---|
+| `material.package-missing`, `material.package-stale`, `material.package-version`, `material.package-refused` | a node material the scene cannot draw as saved is drawn plainly: open the scene in the Tride editor of this version and export it again | the material |
+| `material.picture-refused` | a picture a node material samples is larger than 4096 px on a side, missing from the scene or not a PNG or JPEG: the material is drawn plainly; open the scene in the Tride editor of this version, which makes a large one smaller, and export it again | the material |
+| `material.package-renderer-refused` | this device's renderer could not load the scene's compiled material, or it did not come within 10 s, or a picture of it is larger than the device's textures: the material is drawn plainly. One that comes late takes its own look by itself | `/materialOverrides/<material>` |
+| `material.glass-simplified` | a material is glass (transmission, volume, index of refraction) on an object whose look draws no glass: it is drawn without it | `/materialOverrides/<material>` |
+| `host` | the scene is drawn only in part, without a picture or an environment map, say; the same text is in `partialDrawNotice` | `partialDraw` |
+| `scene.first-frame-stalled` | the scene did not come whole in 10 s: it shows what came of it and draws the rest when it comes | `frameExecutor` |
+| `runtime` | the scene is not drawn any more: the renderer refused a part of its data twice, the second time after a new start; the view keeps its last picture. The scene shown again in a view starts anew | `frameExecutor` |
+| `environment.map-without-diffuse` | an environment map without its own diffuse light: the light is taken from the map approximately | `/environments` |
+| `environment.light-not-built`, `environment.sky-not-drawn` | the environment's light or the sky could not be built: the light before it stays, the sky is not drawn | `/environments` |
+| `view.grading-not-built`, `view.pixelation-not-built` | the colour grading or the pixelation could not be built: the frame is drawn without it | `/render_settings` |
+| `core.notice` | a notice of the runtime (a file from a newer format, a setting not drawn yet, a change that cannot be shown) | `core` |
 
 ### Threads
 
@@ -87,7 +113,10 @@ the next display frame, so scrolling and your animations do not wait for a heavy
 - `getBinding`, `currentState` and the layers' states read the last step shown; a value you just wrote
   reads back at once.
 - `tickOnce`, `advance`, `reset`, `pause` and `pick` wait for the frame being prepared, then run as
-  before: when they return, the scene and the view agree.
+  before: when they return, the scene and the view agree. Before the view's `onLoaded` they do not wait for
+  its first frame: the step is taken at once, and the view shows the scene whole, with that step in it, when
+  its pictures are in. Take a snapshot once the view shows the scene (see `TrideSceneView`, "The picture on
+  the screen").
 - `TrideKitScene.defaultTickMode = .mainThread` (before the first scene loads), or a scene's
   `tickMode`, runs the steps on the main thread as TrideKit did before 0.19.0. It is kept as a way
   back; a later release removes it and says so in its notes.
@@ -138,17 +167,50 @@ A SwiftUI view that draws the scene with Filament (Metal): `TrideSceneView(scene
 
 | | |
 |---|---|
-| `renderPolicy` | `.continuous` — every frame while the view is on screen; `.onDemand` — only frames a scene step changed (saves battery). A view off screen draws nothing either way |
+| `renderPolicy` | `.continuous` — every display frame while the scene plays; `.onDemand` — only frames a scene step changed (saves battery). A paused scene draws only what changes, and a view off screen nothing, either way |
 | `pixelScale` | pixels per point; below the screen's (e.g. 2 on a 3× phone) costs the GPU less |
 | `preferredFPS` | frames drawn a second, e.g. `30` on a slow or hot phone; the scene's logic is woken no more often but still runs 60 steps a second (animations and timings stay the same while the phone keeps that rate, see "Lifecycle"). `nil` (default) — 60; above the screen's rate — the screen's (above 60 on ProMotion needs `CADisableMinimumFrameDurationOnPhone` in the app's Info.plist); 0 or less — the default and one diagnostic. Change it at any time: the scene is not reloaded |
 | `renderOverrides` | render switches over the scene's own settings, see "Render knobs"; `nil` (default) — the scene's settings. Change it at any time: the scene is not reloaded |
 | `handlesTouches` | the view's touches go to the scene's own interactions (default `true`) |
-| `onLoaded` | the scene is on screen |
+| `onLoaded` | the first frame is ready to draw: whole, its pictures in. The picture itself may come later, see "The picture on the screen" below. If the pictures do not all come within 10 s, `onLoaded` comes all the same and the rest is drawn when it comes (`scene.first-frame-stalled`) |
 | `onError` | the view could not load the scene |
 
 The view connects the scene to its renderer itself, before the first frame; `onLoaded` / `onError` arrive
 outside the SwiftUI update, so they may change `@State`. `play()` may be called as soon as the scene
 exists.
+
+**The picture on the screen** can come after `onLoaded`. The first time an app shows a scene the GPU may still
+be compiling its shaders, and until that is done the view is empty, dark or without some of its objects. On an iPhone
+13 Pro Max a heavy scene took 3.5 s at the first launch after the install and 0.2 s at later ones; two other
+scenes, their materials precompiled by the `TrideMaterials` plug-in, 0.5 s and 0.1 s. No callback says when the
+picture is there. An app can ask whether the GPU has finished a frame of the scene in this view: keep a poster until
+it has, and no longer than 10 s:
+
+```swift
+@State private var showsPoster = true
+
+TrideSceneView(scene: scene, onLoaded: {
+    Task {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while let stats = scene.frameStats(), stats.gpuFramesTimed == 0, .now < deadline {
+            try? await Task.sleep(for: .milliseconds(16))
+        }
+        showsPoster = false
+    }
+})
+.overlay { if showsPoster { Poster() } }  // your own view
+```
+
+If the app has shown the scene before, the picture is there by then. The first time it may not be: a frame goes
+without what its shaders are still being compiled for, and is counted all the same, so the picture of a heavy scene
+may come seconds later, the view dark or in part until it does. If that shows in your app, keep the poster longer on
+a first launch of a scene that plays. Over a paused heavy scene do not: in the iOS Simulator a view under an opaque
+poster kept the frame it had last shown, and a paused scene drew no other after the poster went (an iPhone was not
+measured). Call `play()` before the poster goes, or take the poster off by the count.
+
+The count comes for a paused scene too: its first show is drawn a few frames, until the GPU has finished one, then
+the view rests. A view that is not on the screen draws nothing and counts none, hence the limit. Take a snapshot of
+the view at the same moment, with the same care on a first launch.
 
 One view shows one scene. To switch scenes, create a new `TrideKitScene` and give it to the view (the
 view takes the scene's identity); the old scene stops by itself once nothing references it. A scene given

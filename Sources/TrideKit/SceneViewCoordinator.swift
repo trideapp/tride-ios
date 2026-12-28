@@ -11,6 +11,8 @@
 /// - Platform pieces stay in the platform's view file: UIKit's foreground and memory notifications,
 ///   the shrunk layer and `MTKView` (iOS); the display link, window occlusion and the mouse (macOS).
 /// - The scene is handed to the bridge once per view (`sceneLoadAttempted`), loaded or failed.
+/// - While the scene waits for its first full frame (`TrideKitScene.awaitsWholeFrame`) the view draws
+///   nothing new: it shows the prior frame or none until the frame is whole.
 /// - A refused `preferredFPS` and knobs without a scene are each reported once per view.
 /// - Both platforms draw from the view's own display link through `DrawPacer`: a due frame hands the
 ///   bridge the display periods its wake came late by (the scene's frame statistics).
@@ -57,16 +59,14 @@ import TrideKitFilamentBridge
     var requestedFPS: Int?
     var requestedPixelScale: CGFloat?
 
-    /// A view on screen draws what changed (`needsRender`); `.continuous` also every display frame
-    /// while its scene plays, or while temporal anti-aliasing makes still frames differ. A paused
-    /// scene without it would draw the same picture again: it draws on demand. A view without a
-    /// scene (a host driving the bridge) keeps every frame.
+    /// A view on screen draws when a frame is due (`needsRender`: a change, its picture still settling, or
+    /// no frame of its first show timed yet); `.continuous` also every display frame while its scene
+    /// plays. A paused scene would draw the same picture again: it draws on demand. A view without a scene
+    /// (a host driving the bridge) keeps every frame.
     @MainActor
     static func draws(_ policy: TrideSceneView.RenderPolicy, scene: TrideKitScene?, _ bridge: FilamentBridge) -> Bool {
         if bridge.needsRender { return true }
-        guard policy == .continuous else { return false }
-        guard let scene, !scene.isPlaying else { return true }
-        return bridge.temporalAntiAliasing
+        return policy == .continuous && scene?.isPlaying != false
     }
 
     /// One display frame at `distance`: on screen it draws what `draws` allows; near it draws only
@@ -77,6 +77,21 @@ import TrideKitFilamentBridge
     func drawFrame(_ bridge: FilamentBridge, at distance: ScreenDistance, scene: TrideKitScene?, stale: Bool,
                    lateVsyncs: Int = 0, prepare: () -> Void) {
         screenDistance = distance
+        // The scene's first frame is not whole yet, or its executors ended: the view keeps what it shows (prior
+        // frame or none).
+        if distance != .far, let scene, scene.awaitsWholeFrame || scene.keepsLastPicture { return }
+        guard let scene else {
+            drawNow(bridge, at: distance, scene: nil, stale: stale, lateVsyncs: lateVsyncs, prepare: prepare)
+            return
+        }
+        scene.bookedDraw {
+            drawNow(bridge, at: distance, scene: scene, stale: stale, lateVsyncs: lateVsyncs, prepare: prepare)
+        }
+    }
+
+    @MainActor
+    private func drawNow(_ bridge: FilamentBridge, at distance: ScreenDistance, scene: TrideKitScene?, stale: Bool,
+                         lateVsyncs: Int, prepare: () -> Void) {
         switch distance {
         case .onScreen:
             prepare()
@@ -136,7 +151,7 @@ import TrideKitFilamentBridge
             try scene.load(into: bridge)
             onLoaded?(bridge)
             // The host attached the scene in `onLoaded`: its environment says whether the frame has alpha.
-            return bridge.environmentTransparent
+            return bridge.frameTransparent
         } catch {
             TrideLog.error("FilamentMetalView", "scene load failed: \(error.localizedDescription)")
             onLoadError?(error)

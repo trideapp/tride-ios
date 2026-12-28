@@ -7,7 +7,8 @@
 /// ## Non-obvious constraints
 /// - Consumer: `TrideKitScene.applyEnvironment(to:)` → `FilamentBridge.applyEnvironment`, which
 ///   builds the `IndirectLight` (`_ibl`) and the sky's cubemap (`_skybox`) via the KTX1 helpers in
-///   `FilamentBridge.mm`.
+///   `FilamentBridge.mm`. On the executor's path `TrideKitScene.environmentMap` answers a packet's
+///   `preset/<name>_{ibl,skybox}.ktx`.
 /// - Diffuse irradiance SH is embedded in `<name>_ibl.ktx` metadata, so no companion `_sh.txt` is bundled.
 /// - `Resources/ibl/` is a copy of the baked presets with no sync step, so it can lag a re-bake.
 

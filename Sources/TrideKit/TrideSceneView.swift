@@ -2,9 +2,8 @@
 ///
 /// ## Public API
 /// - `TrideSceneView(scene:renderPolicy:pixelScale:preferredFPS:renderOverrides:handlesTouches:onLoaded:onError:)`.
-/// - `TrideSceneView.RenderPolicy` — `.continuous` (every display frame; a paused scene without TAA only
-///   what changes) or `.onDemand` (only frames a scene step changed: a paused or off-screen scene costs
-///   no GPU).
+/// - `TrideSceneView.RenderPolicy` — `.continuous` (every display frame while the scene plays) or
+///   `.onDemand` (only frames a scene step changed: a paused or off-screen scene costs no GPU).
 ///
 /// ## Non-obvious constraints
 /// - The view connects the scene before the first frame, inside the SwiftUI update; `onLoaded` /
@@ -13,15 +12,12 @@
 /// - One view, one scene: the view takes the scene's identity, so another scene gets a new view. The
 ///   same scene in a second view at once moves to that view, and `subscribeDiagnostics` says so
 ///   (`.runtime`, subject `view`); a view shown again later (a card scrolled back) takes it back.
-/// - `handlesTouches` may change at any time; a touch in flight is cancelled on the scene.
-/// - `preferredFPS` may change at any time: the same view and scene go on at the new rate.
+/// - `handlesTouches` may change at any time (a touch in flight is cancelled on the scene), `preferredFPS` too.
 /// - Every scene view of the app draws with one Filament engine and shares its materials; a view
 ///   draws only while it shows on screen, and one more than a screen away gives its frame buffers
 ///   back (its last frame stays) — `FilamentMetalView`.
 /// - `renderOverrides` may change at any time: the same view and scene draw with the new knobs from the
-///   next frame, the scene's animations untouched.
-/// - The view builds the scene from the runtime's own description of it (the core's scene record);
-///   one the runtime hands none of reaches `onError` as `TrideKitSceneNotBuiltError`.
+///   next frame, the scene's animations untouched. A scene that cannot be drawn reaches `onError`.
 /// - macOS 14+ (AppKit): the same API; `handlesTouches` is the mouse — the primary button's
 ///   press, drag and release, a hover while the scene plays, the pointer leaving the view. No wheel
 ///   or pinch. It draws only with the real bridge (`FilamentMacOS` trait, or the released package).
@@ -35,10 +31,11 @@ import TrideCore
 public struct TrideSceneView: View {
     /// When the view draws a frame.
     public enum RenderPolicy: Sendable {
-        /// Every display frame while the view shows on screen — for scenes with temporal effects (TAA).
-        /// A paused scene without TAA draws only what changes: the same picture is not drawn again.
+        /// Every display frame while the scene plays and shows on screen; a paused one draws as `onDemand`.
         case continuous
         /// Only frames a scene step changed: a paused scene, or one scrolled off screen, draws nothing.
+        /// With screen-space reflections or temporal anti-aliasing a change takes a few frames more: those
+        /// effects read the frames before, and the view draws until the picture has settled.
         case onDemand
     }
 
@@ -66,7 +63,11 @@ public struct TrideSceneView: View {
     ///   - handlesTouches: the view's touches go to the scene's own interactions (taps, drags, and a
     ///     follow of the finger while it touches; on the lift the scene hears the pointer leave);
     ///     `false` leaves them to the host. Either way the scene learns the view's size.
-    ///   - onLoaded: the scene is on screen.
+    ///   - onLoaded: the first frame is ready to draw. Keep a poster until `TrideKitScene.frameStats()`
+    ///     counts a `gpuFramesTimed`, 10 s at most (a view that is not on the screen draws nothing and
+    ///     counts none). It counts one for a paused scene as well. The first time an app shows a scene
+    ///     its shaders may still compile then: a frame goes without what waits for them, and the picture
+    ///     of a heavy scene may come seconds later, the view dark or in part until it does.
     ///   - onError: the view could not load the scene.
     public init(
         scene: TrideKitScene,
@@ -102,7 +103,9 @@ public struct TrideSceneView: View {
             onLoaded: { [scene, onLoaded] bridge in
                 // Inside the SwiftUI update: connect now (before the first frame), tell the host later.
                 scene.attachBridge(bridge)
-                Task { @MainActor in onLoaded?() }
+                // Once the first frame is whole (the frame executor's comes in later turns): ready to draw, the
+                // GPU may still compile for it.
+                scene.whenFrameWhole { Task { @MainActor in onLoaded?() } }
             }
         )
         .id(ObjectIdentifier(scene))

@@ -19,7 +19,8 @@
 ///   shared engine the view drawn second carries its neighbour's work. It is no measure of spare capacity.
 /// - `gpuFramesTimed` / `gpuMillisTotal`: the view reads Filament's frame history after each frame drawn; a
 ///   frame's time arrives two or more frames late, so a window's last frames count in the next one, and a view
-///   that stopped drawing shows its last frames when it draws again.
+///   that stopped drawing shows its last frames when it draws again. The first show does not stop before that: a
+///   scene new to a view, playing or not, is drawn until a frame of it is timed, 30 frames at most.
 /// - Counting costs a few integer additions a frame and one read of Filament's frame history; `gpuMillis` and
 ///   the scale are read when the host asks.
 
@@ -56,7 +57,11 @@ public struct TrideFrameStats: Equatable, Sendable {
     /// The side the frame losses of the last 2 s show, as the policy last saw them; `.unseen` while adaptation
     /// is off (nothing is fed then) or no side loses alone.
     public let bottleneck: TrideKitBottleneck
-    /// Frames of this view Filament timed on the GPU, each once (its `FrameInfo.gpuFrameDuration` above 0).
+    /// Frames of this view Filament timed on the GPU, each once (its `FrameInfo.gpuFrameDuration` above 0). Above 0
+    /// the GPU has finished a frame of the scene in this view, for a scene that stands too: the moment to take a poster
+    /// off once the app has shown the scene before. The first time, a frame goes without what its shaders are still
+    /// compiled for, and is counted: the picture of a heavy scene may come seconds after it. Wait for it 10 s at most: a
+    /// view that is not on the screen draws nothing and counts none.
     public let gpuFramesTimed: Int
     /// The GPU time of those frames added up, in ms; `nil` until one was timed, and always on a backend that
     /// times none. The mean GPU time of a frame over a window is the difference of two reads over the

@@ -175,20 +175,31 @@ public enum TrideKitAdvance: Sendable, Equatable {
 
 /// A problem the scene ran into that the host should know about (`subscribeDiagnostics`). Each
 /// `(kind, subject, message)` is reported once per scene; the log gets it too. `code` names the
-/// problem where it has a name every host shares: `material.package-missing`,
-/// `material.package-stale`, `material.package-version`, `material.package-refused` (a node
-/// material drawn plainly).
+/// problem where it has a name every host shares (the same on Android and the web), `nil` otherwise:
+/// - `material.package-missing`, `material.package-stale`, `material.package-version`,
+///   `material.package-refused`, `material.picture-refused`, `material.package-renderer-refused` — a
+///   node material drawn plainly;
+/// - `material.glass-simplified` — a material whose glass this look does not draw;
+/// - `host` — the scene drawn in part (subject `partialDraw`);
+/// - `scene.first-frame-stalled` — the scene did not come whole in 10 s and shows what came;
+/// - `runtime` — the scene is not drawn any more, the view keeps its last picture (subject `frameExecutor`);
+/// - `environment.map-without-diffuse`, `environment.light-not-built`, `environment.sky-not-drawn`
+///   (subject `/environments`), `view.grading-not-built`, `view.pixelation-not-built`
+///   (`/render_settings`) — a part of the scene's look the renderer could not draw as written;
+/// - `core.notice` — a notice of the runtime.
+/// Compare codes, not messages: the words may change between releases.
 public struct TrideKitDiagnostic: Sendable, Equatable, CustomStringConvertible {
     public enum Kind: String, Sendable {
         /// A binding expression failed on a step; `subject` is its pointer.
         case evaluation
-        /// Part of the scene could not be prepared (environment, node material package, generated or
-        /// module mesh); `subject` is the asset or id.
+        /// Something the scene needs could not be loaded (a node material's package or picture, the app's
+        /// picture, a track), or the scene could not be built; `subject` is it.
         case load
-        /// A change the view cannot apply (an unknown or out-of-range pointer); `subject` is the pointer
-        /// or id.
+        /// Not sent any more: a change that cannot be shown is a `runtime` diagnostic of subject `core`,
+        /// its address in the message.
         case pointer
-        /// A call into the runtime failed (`tick`, `pointer`, `setViewport`…); `subject` is the call.
+        /// A call into the runtime failed (`subject` is the call), and what the runtime says of the scene
+        /// (`core`, `partialDraw`, `frameExecutor`).
         case runtime
     }
 

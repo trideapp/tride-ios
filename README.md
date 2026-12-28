@@ -1,4 +1,4 @@
-# TrideKit for iOS — Tride 0.25.1
+# TrideKit for iOS — Tride 0.26.0
 
 Plays Tride scenes (`.trd`) in an iOS or macOS app: the Tride runtime, the Filament renderer and a SwiftUI view on
 top of them. A scene is built in Tride Editor ([tride-editor](https://github.com/trideapp/tride-editor))
@@ -22,7 +22,7 @@ what changed — `CHANGELOG.md`.
 ## In your app
 
 1. File → Add Package Dependencies… → `https://github.com/trideapp/tride-ios` → Dependency Rule
-   "Up to Next Major Version" from 0.25.1.
+   "Up to Next Major Version" from 0.26.0.
 2. Add the **TrideKit** product to your app target (it also exposes the runtime's types — `TrideValue`
    and others; a separate **TrideCore** is only for a target that needs no rendering).
 3. In the target's Build Settings: Excluded Architectures → "+" for Any iOS Simulator SDK → `x86_64`
@@ -80,10 +80,16 @@ struct SceneView: View {
 
 `TrideSceneView` connects the scene to its renderer itself; `onLoaded` / `onError` arrive outside the
 SwiftUI update, so they may change `@State`. `play()` may be called as soon as the scene exists.
+`onLoaded` says the first frame is ready to draw. The first time an app shows a scene its picture can come
+seconds later. Keep a poster until `scene.frameStats()?.gpuFramesTimed` is above 0, no longer than 10 s; that first
+time a heavy scene may still be dark or in part for a while. The lines are in [Docs/API.md](Docs/API.md), "The
+picture on the screen".
 
 Next: `scene.subscribeEvents { print($0.name) }`, `try scene.setBinding("work_elapsed", .number(value: 42))`,
 `try scene.trigger("begin")` — in that order before `play()`, so the first step brings the initial events
-and takes the first values (see "Order of calls and the first frame" in [Docs/API.md](Docs/API.md)). Which Tride an app carries —
+and takes the first values (see "Order of calls and the first frame" in [Docs/API.md](Docs/API.md)).
+`scene.subscribeDiagnostics { print($0) }` hears the problems a scene meets, each with a code where it has one
+("Problem codes" there). Which Tride an app carries —
 `TrideKitScene.buildInfo` (release, commit, `.trd` format); attach it to a bug report.
 
 ## Frame statistics: when to lower quality
@@ -327,6 +333,8 @@ trigger of the open scene.
 - Other Linker Flags: no `-all_load`, and no `-force_load` of another static Rust library. The Tride
   runtime is a static Rust library with its own copy of the Rust standard library; forcing it into an
   app together with another such library fails on duplicate symbols. Plain linking and `-ObjC` are fine.
+- From 0.26 a picture in a scene file larger than 4096 px on a side is not drawn (`setImage` scales its own).
+  The editor of 0.26 makes such a picture smaller when the scene is opened: open it there and export it again.
 - A scene saved by Tride 0.17 or later does not open in TrideKit 0.16.x (`TrideError.NewerFormat`:
   update Tride): the scene's environments are stored as a list since 0.17. Scenes of 0.16 and earlier
   open in 0.17 with the look they had.

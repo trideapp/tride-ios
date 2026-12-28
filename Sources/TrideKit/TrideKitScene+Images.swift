@@ -19,8 +19,8 @@
 /// - The latest call per input wins: a decode a later `setImage` / `imageLoading` / `clearImage` of
 ///   the same input overtook ends `.superseded` and never reaches the scene.
 /// - A picture shows from the step after `.loaded` (the core lays it into the fields on a tick).
-/// - Pixels stay in the store while a slot shows them or the input shows that revision (a
-///   replacement loading keeps the previous photo on screen); then they go.
+/// - Pixels stay in the store while the input shows that revision (a replacement loading keeps the
+///   previous photo on screen): a new view asks for them; then they go.
 /// - Failures go to the runtime (`imageFailed`, the placeholder comes back) and to
 ///   `subscribeDiagnostics` once per `(input, reason)`.
 
@@ -92,6 +92,9 @@ extension TrideKitScene {
             let revision = try trideScene.setImage(
                 name: name, width: UInt32(picture.width), height: UInt32(picture.height))
             hostImages.put(picture, for: HostImageKey(name: name, revision: revision))
+            #if canImport(TrideKitFilamentBridge)
+            supplyPhotoToExecutor(name: name, revision: revision, picture: picture)
+            #endif
             releaseUnshownPictures()
             return .loaded
         } catch {
@@ -108,10 +111,10 @@ extension TrideKitScene {
         }
     }
 
-    /// Let go of every picture no slot shows and whose input no longer shows that revision.
+    /// Let go of every picture whose input no longer shows that revision.
     func releaseUnshownPictures() {
         guard !hostImages.isEmpty else { return }
-        var keep = dispatcher.boundHostPictures
+        var keep: Set<HostImageKey> = []
         for name in hostImages.names {
             guard let input = trideScene.imageInput(name: name), input.width > 0,
                   input.status == "loaded" || input.status == "loading"

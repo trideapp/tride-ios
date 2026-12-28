@@ -598,10 +598,8 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 public protocol TrideSceneProtocol : AnyObject {
     
     /**
-     * Authored active camera slug (`manifest.scene.active_camera`).
-     * `None` = the host keeps its default viewport camera. Runtime
-     * switches arrive as `/scene/active_camera` mutations in [`Self::tick`];
-     * this is the load-time seed.
+     * The scene's active camera now: the authored one at load, then the one a state or a binding
+     * switched to by the last tick. `None` = the host keeps its default viewport camera.
      */
     func activeCamera()  -> String?
     
@@ -693,17 +691,6 @@ public protocol TrideSceneProtocol : AnyObject {
     func currentState()  -> String
     
     /**
-     * Datablock `uid` decoded into flat triangle streams + the palette entry of its
-     * material — the mesh the host instances at every module frame (data-texture
-     * instancing); a parametric datablock at its effective recipe
-     * (pull again after `/datablocks/{uid}/geometry`). `None` when the uid is
-     * unknown / malformed or the decode fails (the host logs it). A view built again reads every
-     * mesh. The one core path the WASM `RuntimeHandle.datablockMesh` takes too
-     * (`tride_runtime_api::SourceData::datablock_mesh`).
-     */
-    func datablockMesh(uid: String)  -> TrideDatablockMesh?
-    
-    /**
      * The camera to draw through while the scene has no active camera, for a view `aspect`
      * wide (width / height). Ask at load and when the aspect changes; keep no own framing rule.
      *
@@ -720,17 +707,16 @@ public protocol TrideSceneProtocol : AnyObject {
     func defaultRenderSettings()  -> TrideRenderSettings
     
     /**
-     * The bent mesh of node `node_uid` — pull it after a
-     * `/deformed/{node_uid}/geometry` announcement with `active: true`; the streams and look as
-     * [`Self::datablock_mesh`] gives them (the node's datablock bent by its deformers). `None` =
-     * no deformer reaches the node: the host draws its own mesh.
-     */
-    func deformedMesh(nodeUid: String)  -> TrideDatablockMesh?
-    
-    /**
      * The view axes the scene's drag interactions claim (none when the runtime is unreachable).
      */
     func dragAxes()  -> TrideDragAxes
+    
+    /**
+     * Whether the scene's frame has alpha (its background is transparent): one answer for the
+     * scene's life, read without the scene's lock. A view makes its surface translucent by it
+     * before the first frame, whatever the scene is busy with.
+     */
+    func drawsTransparent()  -> Bool
     
     /**
      * Emit a declared outgoing event (same contract as
@@ -748,19 +734,11 @@ public protocol TrideSceneProtocol : AnyObject {
     func endAudio(input: String) throws 
     
     /**
-     * The map that lights the scene, as the native hosts read it until they draw
-     * [`Self::environment_frame`]: the frame's light when it is a map, with the
-     * Euler rotation of the environment it comes from; `None` when no map lights the scene. The
-     * hosts enumerate it at load to build the Filament `IndirectLight` + skybox (preset →
-     * bundled KTX, custom → `.trd` `assets/ibl/<uid>_*.ktx`).
+     * The map that lights the scene now: a preset or the scene's own (`assets/ibl/<uid>_*.ktx`),
+     * with the Euler rotation of the environment it comes from; `None` when no map lights the
+     * scene. The executor draws it; this is for an app that says what the scene is lit by.
      */
     func environment()  -> TrideEnvironmentDescriptor?
-    
-    /**
-     * What the scene's environments light and show now — read at load and after a
-     * mutation under the environment's pointers. `None` only when the scene's lock is poisoned.
-     */
-    func environmentFrame()  -> TrideEnvironmentFrame?
     
     /**
      * Alias for [`Self::trigger`] — editor naming; `trigger` kept for existing Swift.
@@ -768,30 +746,57 @@ public protocol TrideSceneProtocol : AnyObject {
     func fireTrigger(name: String) throws 
     
     /**
-     * Trunk geometry of generator `id` at its current epoch, or `None`
-     * when the id is unknown / the recipe failed to evaluate (see tick diagnostics).
+     * Each handle of the scene's packets with its address (`node/{uid}`, `light/{id}`, …): what
+     * a host's check names the executor's objects by (`tride_exec_entity_of`). Empty
+     * before an executor's first packet, and in a build without the frame channel.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
      */
-    func generatedGeometry(id: String)  -> TrideGeneratedGeometry?
+    func frameHandles() throws  -> [TrideFrameHandle]
     
     /**
-     * Pulse table of generator `id`; `None` = nothing to draw.
+     * The first portion of the full frame of the executor that just asked for its channel: its
+     * resource records alone, packed under the scene lock with no time moving, before the first
+     * tick, which packs the rest; the host applies it at once. `false`: nothing packed (no channel
+     * yet, its packer has packed already, a build without the channel).
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
      */
-    func generatorFlow(id: String)  -> TridePulseTable?
+    func framePackResources() throws  -> Bool
     
     /**
-     * Module frames (datablock-bound symbols) of generator `id`; empty when unknown.
+     * A frame without time: the scene as it stands packed under its lock, no tick, no stage, no
+     * write of the scene — what a host asks for when a render knob moved on a standing scene
+     * (`set_render_overrides`), or when its executor answered that it needs a packet. The knobs
+     * given since the last packing are in it; inputs that wait for a tick stay waiting. `false`,
+     * nothing packed: no channel yet, a build without the channel, or the scene never ticked or
+     * was reset and has not ticked since — its first frame is a tick's, the knob waits for it.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
      */
-    func generatorFrames(id: String)  -> [TrideModuleFrame]
+    func framePackStill() throws  -> Bool
     
     /**
-     * The instance row of every instance drawn under `symbol`: little-endian IEEE
-     * binary16, `R G B value` per instance (8 bytes), in the order of
-     * [`Self::generator_module_transforms`] — the colour and value the cloner's effectors with
-     * Color Mode «Fields Color» left on each clone; white / 1 per instance where none colours.
-     * Pull it with the transforms; a host whose material reads it ([`TrideMaterialGraph`]
-     * `instance_colors`) uploads it verbatim as the RGBA16F `instanceColors` texture.
+     * The scene's frame port for `tride_exec_create`, made at the first call; 0 in a build
+     * without the frame channel.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
      */
-    func generatorModuleColors(id: String, symbol: String)  -> Data
+    func framePort() throws  -> UInt64
+    
+    /**
+     * The scene problems of the executor's failures since the last call, each with its pointer,
+     * its code and the core's words, for the host's problem channel as they are. Empty in a build
+     * without the frame channel.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
+     */
+    func frameProblems() throws  -> [TrideFrameProblem]
     
     /**
      * Flat column-major `mat4[]` (LE `f32`, 64 bytes per instance) of the instances drawn
@@ -866,11 +871,6 @@ public protocol TrideSceneProtocol : AnyObject {
     func listBindings()  -> [TrideBindingDescriptor]
     
     /**
-     * Uids of every node drawn bent now.
-     */
-    func listDeformedNodes()  -> [String]
-    
-    /**
      * Authored procedural generators — one per
      * `manifest.generators[]`; hosts pair each with its hosting node via `node_uid`.
      */
@@ -878,7 +878,7 @@ public protocol TrideSceneProtocol : AnyObject {
     
     /**
      * Nodes drawn from a parametric datablock, in manifest order — linked
-     * duplicates once per node. Their geometry: [`Self::datablock_mesh`] of the datablock.
+     * duplicates once per node.
      */
     func listParametricNodes()  -> [TrideParametricNode]
     
@@ -902,21 +902,6 @@ public protocol TrideSceneProtocol : AnyObject {
      * order — the slugs a host loads packages for with [`Self::material_graph`].
      */
     func materialGraphSlugs()  -> [String]
-    
-    /**
-     * The uniforms of `slug`'s `family` package at the scene's current values — pull after a
-     * `/materialOverrides/{slug}/…` mutation. `objectSeed` is left to the host; a masked
-     * material carries `maskThreshold`. Empty = the built-in path.
-     */
-    func materialGraphValues(slug: String, family: String)  -> [TrideMaterialGraphValue]
-    
-    /**
-     * Palette material `slug` as the scene draws it now — authored entry + the timeline /
-     * binding writes to `/materialOverrides/{slug}/…`; a host calls it for the
-     * slugs a tick's mutations touched and recolours every instance of that look. `None` when
-     * the slug is unknown.
-     */
-    func materialParams(slug: String)  -> TrideMaterialParams?
     
     /**
      * The node table's world matrices after the last tick: LE `f32`, 64 bytes per node,
@@ -975,12 +960,6 @@ public protocol TrideSceneProtocol : AnyObject {
     func renderSettingsWith(overrides: TrideRenderOverrides)  -> TrideRenderSettings?
     
     /**
-     * The next tick first hands out every value handed out before, and generators
-     * announce again — for a host that lost its renderer state (a new surface).
-     */
-    func requestFullFrame() throws 
-    
-    /**
      * Preview reset: initial SM state, view-model defaults, the node table back to the
      * manifest's poses.
      * Uses the scene timeline position from the last [`Self::tick`] (`0` if never ticked).
@@ -994,6 +973,16 @@ public protocol TrideSceneProtocol : AnyObject {
      * [`TrideError::InvalidAudio`] for an input that was never begun.
      */
     func resetAudio(input: String) throws 
+    
+    /**
+     * The bytes of a resource the frame executor asked for that the file holds: `kind` of
+     * `resource_kind` — a picture (`id` its `manifest.images` position + 1), a graph package
+     * (`name` its hash). `None` for one the host holds (built-ins, photos, KTX presets), one the
+     * file has not or a picture the core refuses (`TrideRecordImage::refused`): answer «none» then,
+     * the core tells the app ([`Self::frame_problems`]). Read without the scene's lock, on any thread: the files
+     * are fixed at load.
+     */
+    func resourceBytes(kind: UInt32, id: UInt32, name: String)  -> Data?
     
     /**
      * The host's tick loop runs again after standing still (the view off screen, the app in the
@@ -1078,12 +1067,6 @@ public protocol TrideSceneProtocol : AnyObject {
     func setBinding(name: String, value: TrideValue) throws 
     
     /**
-     * Hand out only the mutations of channels that changed since the last tick handed
-     * them out — the host keeps every value until it is written again. Off by default.
-     */
-    func setChangedOnly(enabled: Bool) throws 
-    
-    /**
      * The core's levers as a replay sets them from its record, never running the policy: a
      * tick's input. A stride above 4 is held at 4; with a profile on, its next decision
      * replaces them.
@@ -1092,13 +1075,6 @@ public protocol TrideSceneProtocol : AnyObject {
      * [`TrideError::Internal`] only on mutex poisoning.
      */
     func setCoreLevers(levers: TrideCoreLevers) throws 
-    
-    /**
-     * Hand out `/node/{uid}/drawVisible` — each node's visibility to the renderer, its own flag
-     * and every ancestor's — every node on the next tick, then the ones that changed (all again
-     * after `reset` / `request_full_frame`). Off by default: the stream is what it was.
-     */
-    func setDrawVisibility(enabled: Bool) throws 
     
     /**
      * A picture of `width × height` px — decoded, downscaled to 2048 on the long side, EXIF-turned
@@ -1123,8 +1099,21 @@ public protocol TrideSceneProtocol : AnyObject {
     func setInputsJson(valuesJson: String, strict: Bool) throws  -> String
     
     /**
-     * The host's view: its size in points and — only when it does not draw through
-     * the scene's active camera — its own camera. Send the size the view is drawn at, with the
+     * Give the scene the host's render knobs, replacing the set it held (an empty set: «as in
+     * the scene»). The core holds them and writes the view's look they give into the frame
+     * packets from the nearest packing on — a tick, `advance` or `frame_pack_still`; the call
+     * never waits for a running tick. They are the host's, not the scene's: `reset` keeps them, a
+     * new scene starts with none, and no state, event or value of the scene moves with them. A
+     * value a knob does not take behaves as in `render_settings_with`.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
+     */
+    func setRenderOverrides(overrides: TrideRenderOverrides) throws 
+    
+    /**
+     * The host's view: its size in points and its own camera, looking or framing
+     * ([`TrideHostCamera::framing`]). Send the size the view is drawn at, with the
      * shape of the picture drawn (its width to its height) in the space the pointer's points are
      * in, and an own camera every frame it moves, before the next [`Self::tick`]. It applies to
      * every pointer event from now on and tells the core what is on screen: from the next tick a
@@ -1291,10 +1280,8 @@ public static func load(trdBytes: Data)throws  -> TrideScene {
 
     
     /**
-     * Authored active camera slug (`manifest.scene.active_camera`).
-     * `None` = the host keeps its default viewport camera. Runtime
-     * switches arrive as `/scene/active_camera` mutations in [`Self::tick`];
-     * this is the load-time seed.
+     * The scene's active camera now: the authored one at load, then the one a state or a binding
+     * switched to by the last tick. `None` = the host keeps its default viewport camera.
      */
 open func activeCamera() -> String? {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
@@ -1451,23 +1438,6 @@ open func currentState() -> String {
 }
     
     /**
-     * Datablock `uid` decoded into flat triangle streams + the palette entry of its
-     * material — the mesh the host instances at every module frame (data-texture
-     * instancing); a parametric datablock at its effective recipe
-     * (pull again after `/datablocks/{uid}/geometry`). `None` when the uid is
-     * unknown / malformed or the decode fails (the host logs it). A view built again reads every
-     * mesh. The one core path the WASM `RuntimeHandle.datablockMesh` takes too
-     * (`tride_runtime_api::SourceData::datablock_mesh`).
-     */
-open func datablockMesh(uid: String) -> TrideDatablockMesh? {
-    return try!  FfiConverterOptionTypeTrideDatablockMesh.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_method_tridescene_datablock_mesh(self.uniffiClonePointer(),
-        FfiConverterString.lower(uid),$0
-    )
-})
-}
-    
-    /**
      * The camera to draw through while the scene has no active camera, for a view `aspect`
      * wide (width / height). Ask at load and when the aspect changes; keep no own framing rule.
      *
@@ -1495,25 +1465,23 @@ open func defaultRenderSettings() -> TrideRenderSettings {
 }
     
     /**
-     * The bent mesh of node `node_uid` — pull it after a
-     * `/deformed/{node_uid}/geometry` announcement with `active: true`; the streams and look as
-     * [`Self::datablock_mesh`] gives them (the node's datablock bent by its deformers). `None` =
-     * no deformer reaches the node: the host draws its own mesh.
-     */
-open func deformedMesh(nodeUid: String) -> TrideDatablockMesh? {
-    return try!  FfiConverterOptionTypeTrideDatablockMesh.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_method_tridescene_deformed_mesh(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeUid),$0
-    )
-})
-}
-    
-    /**
      * The view axes the scene's drag interactions claim (none when the runtime is unreachable).
      */
 open func dragAxes() -> TrideDragAxes {
     return try!  FfiConverterTypeTrideDragAxes.lift(try! rustCall() {
     uniffi_tride_ffi_fn_method_tridescene_drag_axes(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * Whether the scene's frame has alpha (its background is transparent): one answer for the
+     * scene's life, read without the scene's lock. A view makes its surface translucent by it
+     * before the first frame, whatever the scene is busy with.
+     */
+open func drawsTransparent() -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_tride_ffi_fn_method_tridescene_draws_transparent(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -1545,26 +1513,13 @@ open func endAudio(input: String)throws  {try rustCallWithError(FfiConverterType
 }
     
     /**
-     * The map that lights the scene, as the native hosts read it until they draw
-     * [`Self::environment_frame`]: the frame's light when it is a map, with the
-     * Euler rotation of the environment it comes from; `None` when no map lights the scene. The
-     * hosts enumerate it at load to build the Filament `IndirectLight` + skybox (preset →
-     * bundled KTX, custom → `.trd` `assets/ibl/<uid>_*.ktx`).
+     * The map that lights the scene now: a preset or the scene's own (`assets/ibl/<uid>_*.ktx`),
+     * with the Euler rotation of the environment it comes from; `None` when no map lights the
+     * scene. The executor draws it; this is for an app that says what the scene is lit by.
      */
 open func environment() -> TrideEnvironmentDescriptor? {
     return try!  FfiConverterOptionTypeTrideEnvironmentDescriptor.lift(try! rustCall() {
     uniffi_tride_ffi_fn_method_tridescene_environment(self.uniffiClonePointer(),$0
-    )
-})
-}
-    
-    /**
-     * What the scene's environments light and show now — read at load and after a
-     * mutation under the environment's pointers. `None` only when the scene's lock is poisoned.
-     */
-open func environmentFrame() -> TrideEnvironmentFrame? {
-    return try!  FfiConverterOptionTypeTrideEnvironmentFrame.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_method_tridescene_environment_frame(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -1580,52 +1535,79 @@ open func fireTrigger(name: String)throws  {try rustCallWithError(FfiConverterTy
 }
     
     /**
-     * Trunk geometry of generator `id` at its current epoch, or `None`
-     * when the id is unknown / the recipe failed to evaluate (see tick diagnostics).
+     * Each handle of the scene's packets with its address (`node/{uid}`, `light/{id}`, …): what
+     * a host's check names the executor's objects by (`tride_exec_entity_of`). Empty
+     * before an executor's first packet, and in a build without the frame channel.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
      */
-open func generatedGeometry(id: String) -> TrideGeneratedGeometry? {
-    return try!  FfiConverterOptionTypeTrideGeneratedGeometry.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_method_tridescene_generated_geometry(self.uniffiClonePointer(),
-        FfiConverterString.lower(id),$0
+open func frameHandles()throws  -> [TrideFrameHandle] {
+    return try  FfiConverterSequenceTypeTrideFrameHandle.lift(try rustCallWithError(FfiConverterTypeTrideError.lift) {
+    uniffi_tride_ffi_fn_method_tridescene_frame_handles(self.uniffiClonePointer(),$0
     )
 })
 }
     
     /**
-     * Pulse table of generator `id`; `None` = nothing to draw.
+     * The first portion of the full frame of the executor that just asked for its channel: its
+     * resource records alone, packed under the scene lock with no time moving, before the first
+     * tick, which packs the rest; the host applies it at once. `false`: nothing packed (no channel
+     * yet, its packer has packed already, a build without the channel).
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
      */
-open func generatorFlow(id: String) -> TridePulseTable? {
-    return try!  FfiConverterOptionTypeTridePulseTable.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_method_tridescene_generator_flow(self.uniffiClonePointer(),
-        FfiConverterString.lower(id),$0
+open func framePackResources()throws  -> Bool {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeTrideError.lift) {
+    uniffi_tride_ffi_fn_method_tridescene_frame_pack_resources(self.uniffiClonePointer(),$0
     )
 })
 }
     
     /**
-     * Module frames (datablock-bound symbols) of generator `id`; empty when unknown.
+     * A frame without time: the scene as it stands packed under its lock, no tick, no stage, no
+     * write of the scene — what a host asks for when a render knob moved on a standing scene
+     * (`set_render_overrides`), or when its executor answered that it needs a packet. The knobs
+     * given since the last packing are in it; inputs that wait for a tick stay waiting. `false`,
+     * nothing packed: no channel yet, a build without the channel, or the scene never ticked or
+     * was reset and has not ticked since — its first frame is a tick's, the knob waits for it.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
      */
-open func generatorFrames(id: String) -> [TrideModuleFrame] {
-    return try!  FfiConverterSequenceTypeTrideModuleFrame.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_method_tridescene_generator_frames(self.uniffiClonePointer(),
-        FfiConverterString.lower(id),$0
+open func framePackStill()throws  -> Bool {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeTrideError.lift) {
+    uniffi_tride_ffi_fn_method_tridescene_frame_pack_still(self.uniffiClonePointer(),$0
     )
 })
 }
     
     /**
-     * The instance row of every instance drawn under `symbol`: little-endian IEEE
-     * binary16, `R G B value` per instance (8 bytes), in the order of
-     * [`Self::generator_module_transforms`] — the colour and value the cloner's effectors with
-     * Color Mode «Fields Color» left on each clone; white / 1 per instance where none colours.
-     * Pull it with the transforms; a host whose material reads it ([`TrideMaterialGraph`]
-     * `instance_colors`) uploads it verbatim as the RGBA16F `instanceColors` texture.
+     * The scene's frame port for `tride_exec_create`, made at the first call; 0 in a build
+     * without the frame channel.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
      */
-open func generatorModuleColors(id: String, symbol: String) -> Data {
-    return try!  FfiConverterData.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_method_tridescene_generator_module_colors(self.uniffiClonePointer(),
-        FfiConverterString.lower(id),
-        FfiConverterString.lower(symbol),$0
+open func framePort()throws  -> UInt64 {
+    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeTrideError.lift) {
+    uniffi_tride_ffi_fn_method_tridescene_frame_port(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * The scene problems of the executor's failures since the last call, each with its pointer,
+     * its code and the core's words, for the host's problem channel as they are. Empty in a build
+     * without the frame channel.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
+     */
+open func frameProblems()throws  -> [TrideFrameProblem] {
+    return try  FfiConverterSequenceTypeTrideFrameProblem.lift(try rustCallWithError(FfiConverterTypeTrideError.lift) {
+    uniffi_tride_ffi_fn_method_tridescene_frame_problems(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -1766,16 +1748,6 @@ open func listBindings() -> [TrideBindingDescriptor] {
 }
     
     /**
-     * Uids of every node drawn bent now.
-     */
-open func listDeformedNodes() -> [String] {
-    return try!  FfiConverterSequenceString.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_method_tridescene_list_deformed_nodes(self.uniffiClonePointer(),$0
-    )
-})
-}
-    
-    /**
      * Authored procedural generators — one per
      * `manifest.generators[]`; hosts pair each with its hosting node via `node_uid`.
      */
@@ -1788,7 +1760,7 @@ open func listGenerators() -> [TrideGeneratorDescriptor] {
     
     /**
      * Nodes drawn from a parametric datablock, in manifest order — linked
-     * duplicates once per node. Their geometry: [`Self::datablock_mesh`] of the datablock.
+     * duplicates once per node.
      */
 open func listParametricNodes() -> [TrideParametricNode] {
     return try!  FfiConverterSequenceTypeTrideParametricNode.lift(try! rustCall() {
@@ -1831,34 +1803,6 @@ open func materialGraphProblems() -> [TrideMaterialGraphProblem] {
 open func materialGraphSlugs() -> [String] {
     return try!  FfiConverterSequenceString.lift(try! rustCall() {
     uniffi_tride_ffi_fn_method_tridescene_material_graph_slugs(self.uniffiClonePointer(),$0
-    )
-})
-}
-    
-    /**
-     * The uniforms of `slug`'s `family` package at the scene's current values — pull after a
-     * `/materialOverrides/{slug}/…` mutation. `objectSeed` is left to the host; a masked
-     * material carries `maskThreshold`. Empty = the built-in path.
-     */
-open func materialGraphValues(slug: String, family: String) -> [TrideMaterialGraphValue] {
-    return try!  FfiConverterSequenceTypeTrideMaterialGraphValue.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_method_tridescene_material_graph_values(self.uniffiClonePointer(),
-        FfiConverterString.lower(slug),
-        FfiConverterString.lower(family),$0
-    )
-})
-}
-    
-    /**
-     * Palette material `slug` as the scene draws it now — authored entry + the timeline /
-     * binding writes to `/materialOverrides/{slug}/…`; a host calls it for the
-     * slugs a tick's mutations touched and recolours every instance of that look. `None` when
-     * the slug is unknown.
-     */
-open func materialParams(slug: String) -> TrideMaterialParams? {
-    return try!  FfiConverterOptionTypeTrideMaterialParams.lift(try! rustCall() {
-    uniffi_tride_ffi_fn_method_tridescene_material_params(self.uniffiClonePointer(),
-        FfiConverterString.lower(slug),$0
     )
 })
 }
@@ -1961,16 +1905,6 @@ open func renderSettingsWith(overrides: TrideRenderOverrides) -> TrideRenderSett
 }
     
     /**
-     * The next tick first hands out every value handed out before, and generators
-     * announce again — for a host that lost its renderer state (a new surface).
-     */
-open func requestFullFrame()throws  {try rustCallWithError(FfiConverterTypeTrideError.lift) {
-    uniffi_tride_ffi_fn_method_tridescene_request_full_frame(self.uniffiClonePointer(),$0
-    )
-}
-}
-    
-    /**
      * Preview reset: initial SM state, view-model defaults, the node table back to the
      * manifest's poses.
      * Uses the scene timeline position from the last [`Self::tick`] (`0` if never ticked).
@@ -1992,6 +1926,24 @@ open func resetAudio(input: String)throws  {try rustCallWithError(FfiConverterTy
         FfiConverterString.lower(input),$0
     )
 }
+}
+    
+    /**
+     * The bytes of a resource the frame executor asked for that the file holds: `kind` of
+     * `resource_kind` — a picture (`id` its `manifest.images` position + 1), a graph package
+     * (`name` its hash). `None` for one the host holds (built-ins, photos, KTX presets), one the
+     * file has not or a picture the core refuses (`TrideRecordImage::refused`): answer «none» then,
+     * the core tells the app ([`Self::frame_problems`]). Read without the scene's lock, on any thread: the files
+     * are fixed at load.
+     */
+open func resourceBytes(kind: UInt32, id: UInt32, name: String) -> Data? {
+    return try!  FfiConverterOptionData.lift(try! rustCall() {
+    uniffi_tride_ffi_fn_method_tridescene_resource_bytes(self.uniffiClonePointer(),
+        FfiConverterUInt32.lower(kind),
+        FfiConverterUInt32.lower(id),
+        FfiConverterString.lower(name),$0
+    )
+})
 }
     
     /**
@@ -2121,17 +2073,6 @@ open func setBinding(name: String, value: TrideValue)throws  {try rustCallWithEr
 }
     
     /**
-     * Hand out only the mutations of channels that changed since the last tick handed
-     * them out — the host keeps every value until it is written again. Off by default.
-     */
-open func setChangedOnly(enabled: Bool)throws  {try rustCallWithError(FfiConverterTypeTrideError.lift) {
-    uniffi_tride_ffi_fn_method_tridescene_set_changed_only(self.uniffiClonePointer(),
-        FfiConverterBool.lower(enabled),$0
-    )
-}
-}
-    
-    /**
      * The core's levers as a replay sets them from its record, never running the policy: a
      * tick's input. A stride above 4 is held at 4; with a profile on, its next decision
      * replaces them.
@@ -2142,18 +2083,6 @@ open func setChangedOnly(enabled: Bool)throws  {try rustCallWithError(FfiConvert
 open func setCoreLevers(levers: TrideCoreLevers)throws  {try rustCallWithError(FfiConverterTypeTrideError.lift) {
     uniffi_tride_ffi_fn_method_tridescene_set_core_levers(self.uniffiClonePointer(),
         FfiConverterTypeTrideCoreLevers.lower(levers),$0
-    )
-}
-}
-    
-    /**
-     * Hand out `/node/{uid}/drawVisible` — each node's visibility to the renderer, its own flag
-     * and every ancestor's — every node on the next tick, then the ones that changed (all again
-     * after `reset` / `request_full_frame`). Off by default: the stream is what it was.
-     */
-open func setDrawVisibility(enabled: Bool)throws  {try rustCallWithError(FfiConverterTypeTrideError.lift) {
-    uniffi_tride_ffi_fn_method_tridescene_set_draw_visibility(self.uniffiClonePointer(),
-        FfiConverterBool.lower(enabled),$0
     )
 }
 }
@@ -2196,8 +2125,26 @@ open func setInputsJson(valuesJson: String, strict: Bool)throws  -> String {
 }
     
     /**
-     * The host's view: its size in points and — only when it does not draw through
-     * the scene's active camera — its own camera. Send the size the view is drawn at, with the
+     * Give the scene the host's render knobs, replacing the set it held (an empty set: «as in
+     * the scene»). The core holds them and writes the view's look they give into the frame
+     * packets from the nearest packing on — a tick, `advance` or `frame_pack_still`; the call
+     * never waits for a running tick. They are the host's, not the scene's: `reset` keeps them, a
+     * new scene starts with none, and no state, event or value of the scene moves with them. A
+     * value a knob does not take behaves as in `render_settings_with`.
+     *
+     * # Errors
+     * [`TrideError::Internal`] only on mutex poisoning.
+     */
+open func setRenderOverrides(overrides: TrideRenderOverrides)throws  {try rustCallWithError(FfiConverterTypeTrideError.lift) {
+    uniffi_tride_ffi_fn_method_tridescene_set_render_overrides(self.uniffiClonePointer(),
+        FfiConverterTypeTrideRenderOverrides.lower(overrides),$0
+    )
+}
+}
+    
+    /**
+     * The host's view: its size in points and its own camera, looking or framing
+     * ([`TrideHostCamera::framing`]). Send the size the view is drawn at, with the
      * shape of the picture drawn (its width to its height) in the space the pointer's points are
      * in, and an own camera every frame it moves, before the next [`Self::tick`]. It applies to
      * every pointer event from now on and tells the core what is on screen: from the next tick a
@@ -2396,7 +2343,7 @@ public func FfiConverterTypeTrideScene_lower(_ value: TrideScene) -> UnsafeMutab
  */
 public struct AdvanceResult {
     /**
-     * Final value of every pointer the script's ticks wrote — apply it like one tick.
+     * What the script's ticks reported.
      */
     public var tick: TickResult
     /**
@@ -2416,7 +2363,7 @@ public struct AdvanceResult {
     // declare one manually.
     public init(
         /**
-         * Final value of every pointer the script's ticks wrote — apply it like one tick.
+         * What the script's ticks reported.
          */tick: TickResult, 
         /**
          * Ticks the script ran (the final geometry tick included).
@@ -2599,44 +2546,23 @@ public func FfiConverterTypeEvalDiagnostic_lower(_ value: EvalDiagnostic) -> Rus
 /**
  * Result of [`TrideScene::tick`].
  *
- * `mutations` is the flat list of properties this tick changed: each one's JSON Pointer
- * (RFC 6901) and its value as `typed_value` (numbers, vectors, quaternions and colours without a
- * JSON round trip; other shapes as `Json { raw }`). Hosts read `mutations[i].pointer` and
- * `mutations[i].typed_value`.
+ * What the tick drew goes to the host's executor through the scene's frame port; a node's pose,
+ * visibility and weights and the scene's active camera are asked with
+ * [`TrideScene::read_property`].
  */
 public struct TickResult {
-    /**
-     * Every property this tick mutated: its JSON Pointer and its typed value.
-     */
-    public var mutations: [TrideMutation]
     /**
      * Per-binding eval failures collected during this tick.
      */
     public var diagnostics: [EvalDiagnostic]
-    /**
-     * The skins' palettes this tick moved (only changed ones; all after load, `reset` and
-     * `request_full_frame`): `setBones` per mesh part, the part's box beside. After `advance`,
-     * the last of each one its ticks moved. Additive (R-FFIStability).
-     */
-    public var bonePalettes: [TrideBonePalette]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(
         /**
-         * Every property this tick mutated: its JSON Pointer and its typed value.
-         */mutations: [TrideMutation], 
-        /**
          * Per-binding eval failures collected during this tick.
-         */diagnostics: [EvalDiagnostic], 
-        /**
-         * The skins' palettes this tick moved (only changed ones; all after load, `reset` and
-         * `request_full_frame`): `setBones` per mesh part, the part's box beside. After `advance`,
-         * the last of each one its ticks moved. Additive (R-FFIStability).
-         */bonePalettes: [TrideBonePalette] = []) {
-        self.mutations = mutations
+         */diagnostics: [EvalDiagnostic]) {
         self.diagnostics = diagnostics
-        self.bonePalettes = bonePalettes
     }
 }
 
@@ -2644,22 +2570,14 @@ public struct TickResult {
 
 extension TickResult: Equatable, Hashable {
     public static func ==(lhs: TickResult, rhs: TickResult) -> Bool {
-        if lhs.mutations != rhs.mutations {
-            return false
-        }
         if lhs.diagnostics != rhs.diagnostics {
-            return false
-        }
-        if lhs.bonePalettes != rhs.bonePalettes {
             return false
         }
         return true
     }
 
     public func hash(into hasher: inout Hasher) {
-        hasher.combine(mutations)
         hasher.combine(diagnostics)
-        hasher.combine(bonePalettes)
     }
 }
 
@@ -2671,16 +2589,12 @@ public struct FfiConverterTypeTickResult: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TickResult {
         return
             try TickResult(
-                mutations: FfiConverterSequenceTypeTrideMutation.read(from: &buf), 
-                diagnostics: FfiConverterSequenceTypeEvalDiagnostic.read(from: &buf), 
-                bonePalettes: FfiConverterSequenceTypeTrideBonePalette.read(from: &buf)
+                diagnostics: FfiConverterSequenceTypeEvalDiagnostic.read(from: &buf)
         )
     }
 
     public static func write(_ value: TickResult, into buf: inout [UInt8]) {
-        FfiConverterSequenceTypeTrideMutation.write(value.mutations, into: &buf)
         FfiConverterSequenceTypeEvalDiagnostic.write(value.diagnostics, into: &buf)
-        FfiConverterSequenceTypeTrideBonePalette.write(value.bonePalettes, into: &buf)
     }
 }
 
@@ -3145,131 +3059,6 @@ public func FfiConverterTypeTrideBloomOptions_lower(_ value: TrideBloomOptions) 
 
 
 /**
- * One skinned mesh part's bones of a tick.
- */
-public struct TrideBonePalette {
-    /**
-     * The mesh node's row (`TrideSceneRecord::nodes`).
-     */
-    public var mesh: UInt32
-    /**
-     * The skin, by position in `TrideSceneRecord::skins`.
-     */
-    public var skin: UInt32
-    /**
-     * The part ([`TrideSkinPart::part`]); 0 for an unsplit mesh.
-     */
-    public var part: UInt32
-    /**
-     * `inv(W_mesh) × W_joint × IBM` per joint of the part, its order: little-endian `f32 × 16`
-     * column-major each.
-     */
-    public var bones: Data
-    /**
-     * The part's mesh-space box under these bones; `None` = no bone weighs a vertex.
-     */
-    public var bounds: TrideBounds?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(
-        /**
-         * The mesh node's row (`TrideSceneRecord::nodes`).
-         */mesh: UInt32, 
-        /**
-         * The skin, by position in `TrideSceneRecord::skins`.
-         */skin: UInt32, 
-        /**
-         * The part ([`TrideSkinPart::part`]); 0 for an unsplit mesh.
-         */part: UInt32, 
-        /**
-         * `inv(W_mesh) × W_joint × IBM` per joint of the part, its order: little-endian `f32 × 16`
-         * column-major each.
-         */bones: Data, 
-        /**
-         * The part's mesh-space box under these bones; `None` = no bone weighs a vertex.
-         */bounds: TrideBounds?) {
-        self.mesh = mesh
-        self.skin = skin
-        self.part = part
-        self.bones = bones
-        self.bounds = bounds
-    }
-}
-
-
-
-extension TrideBonePalette: Equatable, Hashable {
-    public static func ==(lhs: TrideBonePalette, rhs: TrideBonePalette) -> Bool {
-        if lhs.mesh != rhs.mesh {
-            return false
-        }
-        if lhs.skin != rhs.skin {
-            return false
-        }
-        if lhs.part != rhs.part {
-            return false
-        }
-        if lhs.bones != rhs.bones {
-            return false
-        }
-        if lhs.bounds != rhs.bounds {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(mesh)
-        hasher.combine(skin)
-        hasher.combine(part)
-        hasher.combine(bones)
-        hasher.combine(bounds)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideBonePalette: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideBonePalette {
-        return
-            try TrideBonePalette(
-                mesh: FfiConverterUInt32.read(from: &buf), 
-                skin: FfiConverterUInt32.read(from: &buf), 
-                part: FfiConverterUInt32.read(from: &buf), 
-                bones: FfiConverterData.read(from: &buf), 
-                bounds: FfiConverterOptionTypeTrideBounds.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideBonePalette, into buf: inout [UInt8]) {
-        FfiConverterUInt32.write(value.mesh, into: &buf)
-        FfiConverterUInt32.write(value.skin, into: &buf)
-        FfiConverterUInt32.write(value.part, into: &buf)
-        FfiConverterData.write(value.bones, into: &buf)
-        FfiConverterOptionTypeTrideBounds.write(value.bounds, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideBonePalette_lift(_ buf: RustBuffer) throws -> TrideBonePalette {
-    return try FfiConverterTypeTrideBonePalette.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideBonePalette_lower(_ value: TrideBonePalette) -> RustBuffer {
-    return FfiConverterTypeTrideBonePalette.lower(value)
-}
-
-
-/**
  * One host binding of an input.
  */
 public struct TrideBoundInput {
@@ -3343,87 +3132,6 @@ public func FfiConverterTypeTrideBoundInput_lift(_ buf: RustBuffer) throws -> Tr
 #endif
 public func FfiConverterTypeTrideBoundInput_lower(_ value: TrideBoundInput) -> RustBuffer {
     return FfiConverterTypeTrideBoundInput.lower(value)
-}
-
-
-/**
- * A mesh-space axis-aligned box.
- */
-public struct TrideBounds {
-    /**
-     * `xyz`.
-     */
-    public var min: [Float]
-    /**
-     * `xyz`.
-     */
-    public var max: [Float]
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(
-        /**
-         * `xyz`.
-         */min: [Float], 
-        /**
-         * `xyz`.
-         */max: [Float]) {
-        self.min = min
-        self.max = max
-    }
-}
-
-
-
-extension TrideBounds: Equatable, Hashable {
-    public static func ==(lhs: TrideBounds, rhs: TrideBounds) -> Bool {
-        if lhs.min != rhs.min {
-            return false
-        }
-        if lhs.max != rhs.max {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(min)
-        hasher.combine(max)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideBounds: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideBounds {
-        return
-            try TrideBounds(
-                min: FfiConverterSequenceFloat.read(from: &buf), 
-                max: FfiConverterSequenceFloat.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideBounds, into buf: inout [UInt8]) {
-        FfiConverterSequenceFloat.write(value.min, into: &buf)
-        FfiConverterSequenceFloat.write(value.max, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideBounds_lift(_ buf: RustBuffer) throws -> TrideBounds {
-    return try FfiConverterTypeTrideBounds.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideBounds_lower(_ value: TrideBounds) -> RustBuffer {
-    return FfiConverterTypeTrideBounds.lower(value)
 }
 
 
@@ -3587,618 +3295,6 @@ public func FfiConverterTypeTrideCoreLevers_lift(_ buf: RustBuffer) throws -> Tr
 #endif
 public func FfiConverterTypeTrideCoreLevers_lower(_ value: TrideCoreLevers) -> RustBuffer {
     return FfiConverterTypeTrideCoreLevers.lower(value)
-}
-
-
-/**
- * One datablock decoded for module instancing (`TrideScene::datablock_mesh`).
- * Byte streams as in [`TrideGeneratedGeometry`] (LE `f32` / `u32`, one memcpy each).
- */
-public struct TrideDatablockMesh {
-    public var uid: String
-    /**
-     * Palette slug of the first primitive (`materialOverrides[].id`), if bound.
-     */
-    public var material: String?
-    /**
-     * The mesh's look: the `materialOverrides[]` entry for `material`, else the default look
-     * (white plastic: metallic 0, roughness 0.5) — never the L-system bark, which is a trunk's
-     * default only. Always `Some`; optional for the record's shape.
-     */
-    public var materialParams: TrideMaterialParams?
-    public var positions: Data
-    /**
-     * Empty when the datablock carries no normals.
-     */
-    public var normals: Data
-    /**
-     * Empty when the datablock carries no `TEXCOORD_0`; a primitive without it beside one with
-     * it reads (1, 1), gltfio's dummy UV.
-     */
-    public var uvs: Data
-    /**
-     * RGBA `f32` per vertex from `COLOR_0`, empty when the datablock carries none.
-     * It MULTIPLIES the material's base colour: a primitive without the attribute reads white.
-     */
-    public var colors: Data
-    public var indices: Data
-    /**
-     * FNV-1a over the streams (16 hex chars) — the bridge re-uploads a mesh registered
-     * under the same uid when this changes.
-     */
-    public var contentHash: String
-    /**
-     * Little-endian `f32` glTF `TANGENT` (`xyzw`, w = handedness) per vertex: the datablock's
-     * own stream when it carries one, else `MikkTSpace` while `material` draws a normal map;
-     * empty otherwise — the bridge frames by the normal alone.
-     */
-    public var tangents: Data
-    /**
-     * Draw groups in index order, each with its own look (its palette entry, else the glTF
-     * default): an Extrude cloned as a module — face / back / side / fillet. Empty = the whole
-     * mesh is one group wearing `material_params`. Additive (R-FFIStability).
-     */
-    public var groups: [TrideGeometryGroup]
-    /**
-     * Little-endian `f32` `TEXCOORD_1` per vertex; `None` when the datablock carries none. A
-     * bridge that draws one UV set ignores it. Additive (R-FFIStability).
-     */
-    public var uvs1: Data?
-    /**
-     * How `indices` assemble — `"triangles"`; every group draws it. Additive.
-     */
-    public var topology: String
-    /**
-     * gltfio's ubershader key of the first group — the one group of a mesh without `groups`;
-     * each group carries its own. Additive (R-FFIStability).
-     */
-    public var materialKey: TrideMaterialKey?
-    /**
-     * The datablock's points / lines / line and triangle strips (glTF modes 0, 1, 3, 5): one
-     * mesh each with its own streams and indices, drawn as more primitives of the same
-     * renderable, as gltfio draws them. Empty for a triangle-list-only datablock. Additive.
-     */
-    public var parts: [TrideDatablockPart]
-    /**
-     * Morph targets (glTF §3.7.2.2), the deltas over this mesh's vertices. Additive.
-     */
-    public var morphTargets: [TrideMorphTarget]
-    /**
-     * Mesh-space box of every position, widened by each vertex's `Σ|δ|` over the morph targets
-     * (weights in [−1, 1]); `None` without vertices. A skinned mesh's is its bind pose:
-     * [`TickResult::bone_palettes`] bring each part's box per tick. Additive.
-     */
-    public var bounds: TrideBounds?
-    /**
-     * Little-endian `u16 × 4` `JOINTS_0` per vertex: positions in `skin.joints`, or in the
-     * part's palette once cut (`skin_parts`); `None` without influences. Additive.
-     */
-    public var joints: Data?
-    /**
-     * Little-endian `f32 × 4` `WEIGHTS_0` per vertex, an `f32` set normalized to sum 1 as
-     * gltfio's `normalizeSkinningWeights`; as long as `joints`. Additive.
-     */
-    public var weights: Data?
-    /**
-     * A skin over 256 joints cut into parts, each an index range of a group with its own
-     * palette (≤ 256 joints), numbered across the datablock (this mesh, then `parts`). Empty =
-     * one part, the skin's joints in order. Additive.
-     */
-    public var skinParts: [TrideSkinPart]
-    /**
-     * The attributes of the first group — the one group of a mesh without `groups`; each group
-     * carries its own. `None` for a built mesh (its streams are whole). Additive.
-     */
-    public var attributes: TrideVertexAttributes?
-    /**
-     * The streams the file stores as integers the GPU widens (`KHR_mesh_quantization`): upload
-     * these to the `VertexBuffer` in place of the `f32` stream of the same name, which stays for
-     * CPU work (`SurfaceOrientation`); `None` = every stream is `f32`. Additive.
-     */
-    public var stored: TrideStoredStreams?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(uid: String, 
-        /**
-         * Palette slug of the first primitive (`materialOverrides[].id`), if bound.
-         */material: String?, 
-        /**
-         * The mesh's look: the `materialOverrides[]` entry for `material`, else the default look
-         * (white plastic: metallic 0, roughness 0.5) — never the L-system bark, which is a trunk's
-         * default only. Always `Some`; optional for the record's shape.
-         */materialParams: TrideMaterialParams?, positions: Data, 
-        /**
-         * Empty when the datablock carries no normals.
-         */normals: Data, 
-        /**
-         * Empty when the datablock carries no `TEXCOORD_0`; a primitive without it beside one with
-         * it reads (1, 1), gltfio's dummy UV.
-         */uvs: Data, 
-        /**
-         * RGBA `f32` per vertex from `COLOR_0`, empty when the datablock carries none.
-         * It MULTIPLIES the material's base colour: a primitive without the attribute reads white.
-         */colors: Data, indices: Data, 
-        /**
-         * FNV-1a over the streams (16 hex chars) — the bridge re-uploads a mesh registered
-         * under the same uid when this changes.
-         */contentHash: String, 
-        /**
-         * Little-endian `f32` glTF `TANGENT` (`xyzw`, w = handedness) per vertex: the datablock's
-         * own stream when it carries one, else `MikkTSpace` while `material` draws a normal map;
-         * empty otherwise — the bridge frames by the normal alone.
-         */tangents: Data, 
-        /**
-         * Draw groups in index order, each with its own look (its palette entry, else the glTF
-         * default): an Extrude cloned as a module — face / back / side / fillet. Empty = the whole
-         * mesh is one group wearing `material_params`. Additive (R-FFIStability).
-         */groups: [TrideGeometryGroup], 
-        /**
-         * Little-endian `f32` `TEXCOORD_1` per vertex; `None` when the datablock carries none. A
-         * bridge that draws one UV set ignores it. Additive (R-FFIStability).
-         */uvs1: Data? = nil, 
-        /**
-         * How `indices` assemble — `"triangles"`; every group draws it. Additive.
-         */topology: String = "triangles", 
-        /**
-         * gltfio's ubershader key of the first group — the one group of a mesh without `groups`;
-         * each group carries its own. Additive (R-FFIStability).
-         */materialKey: TrideMaterialKey? = nil, 
-        /**
-         * The datablock's points / lines / line and triangle strips (glTF modes 0, 1, 3, 5): one
-         * mesh each with its own streams and indices, drawn as more primitives of the same
-         * renderable, as gltfio draws them. Empty for a triangle-list-only datablock. Additive.
-         */parts: [TrideDatablockPart] = [], 
-        /**
-         * Morph targets (glTF §3.7.2.2), the deltas over this mesh's vertices. Additive.
-         */morphTargets: [TrideMorphTarget] = [], 
-        /**
-         * Mesh-space box of every position, widened by each vertex's `Σ|δ|` over the morph targets
-         * (weights in [−1, 1]); `None` without vertices. A skinned mesh's is its bind pose:
-         * [`TickResult::bone_palettes`] bring each part's box per tick. Additive.
-         */bounds: TrideBounds? = nil, 
-        /**
-         * Little-endian `u16 × 4` `JOINTS_0` per vertex: positions in `skin.joints`, or in the
-         * part's palette once cut (`skin_parts`); `None` without influences. Additive.
-         */joints: Data? = nil, 
-        /**
-         * Little-endian `f32 × 4` `WEIGHTS_0` per vertex, an `f32` set normalized to sum 1 as
-         * gltfio's `normalizeSkinningWeights`; as long as `joints`. Additive.
-         */weights: Data? = nil, 
-        /**
-         * A skin over 256 joints cut into parts, each an index range of a group with its own
-         * palette (≤ 256 joints), numbered across the datablock (this mesh, then `parts`). Empty =
-         * one part, the skin's joints in order. Additive.
-         */skinParts: [TrideSkinPart] = [], 
-        /**
-         * The attributes of the first group — the one group of a mesh without `groups`; each group
-         * carries its own. `None` for a built mesh (its streams are whole). Additive.
-         */attributes: TrideVertexAttributes? = nil, 
-        /**
-         * The streams the file stores as integers the GPU widens (`KHR_mesh_quantization`): upload
-         * these to the `VertexBuffer` in place of the `f32` stream of the same name, which stays for
-         * CPU work (`SurfaceOrientation`); `None` = every stream is `f32`. Additive.
-         */stored: TrideStoredStreams? = nil) {
-        self.uid = uid
-        self.material = material
-        self.materialParams = materialParams
-        self.positions = positions
-        self.normals = normals
-        self.uvs = uvs
-        self.colors = colors
-        self.indices = indices
-        self.contentHash = contentHash
-        self.tangents = tangents
-        self.groups = groups
-        self.uvs1 = uvs1
-        self.topology = topology
-        self.materialKey = materialKey
-        self.parts = parts
-        self.morphTargets = morphTargets
-        self.bounds = bounds
-        self.joints = joints
-        self.weights = weights
-        self.skinParts = skinParts
-        self.attributes = attributes
-        self.stored = stored
-    }
-}
-
-
-
-extension TrideDatablockMesh: Equatable, Hashable {
-    public static func ==(lhs: TrideDatablockMesh, rhs: TrideDatablockMesh) -> Bool {
-        if lhs.uid != rhs.uid {
-            return false
-        }
-        if lhs.material != rhs.material {
-            return false
-        }
-        if lhs.materialParams != rhs.materialParams {
-            return false
-        }
-        if lhs.positions != rhs.positions {
-            return false
-        }
-        if lhs.normals != rhs.normals {
-            return false
-        }
-        if lhs.uvs != rhs.uvs {
-            return false
-        }
-        if lhs.colors != rhs.colors {
-            return false
-        }
-        if lhs.indices != rhs.indices {
-            return false
-        }
-        if lhs.contentHash != rhs.contentHash {
-            return false
-        }
-        if lhs.tangents != rhs.tangents {
-            return false
-        }
-        if lhs.groups != rhs.groups {
-            return false
-        }
-        if lhs.uvs1 != rhs.uvs1 {
-            return false
-        }
-        if lhs.topology != rhs.topology {
-            return false
-        }
-        if lhs.materialKey != rhs.materialKey {
-            return false
-        }
-        if lhs.parts != rhs.parts {
-            return false
-        }
-        if lhs.morphTargets != rhs.morphTargets {
-            return false
-        }
-        if lhs.bounds != rhs.bounds {
-            return false
-        }
-        if lhs.joints != rhs.joints {
-            return false
-        }
-        if lhs.weights != rhs.weights {
-            return false
-        }
-        if lhs.skinParts != rhs.skinParts {
-            return false
-        }
-        if lhs.attributes != rhs.attributes {
-            return false
-        }
-        if lhs.stored != rhs.stored {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(uid)
-        hasher.combine(material)
-        hasher.combine(materialParams)
-        hasher.combine(positions)
-        hasher.combine(normals)
-        hasher.combine(uvs)
-        hasher.combine(colors)
-        hasher.combine(indices)
-        hasher.combine(contentHash)
-        hasher.combine(tangents)
-        hasher.combine(groups)
-        hasher.combine(uvs1)
-        hasher.combine(topology)
-        hasher.combine(materialKey)
-        hasher.combine(parts)
-        hasher.combine(morphTargets)
-        hasher.combine(bounds)
-        hasher.combine(joints)
-        hasher.combine(weights)
-        hasher.combine(skinParts)
-        hasher.combine(attributes)
-        hasher.combine(stored)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideDatablockMesh: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideDatablockMesh {
-        return
-            try TrideDatablockMesh(
-                uid: FfiConverterString.read(from: &buf), 
-                material: FfiConverterOptionString.read(from: &buf), 
-                materialParams: FfiConverterOptionTypeTrideMaterialParams.read(from: &buf), 
-                positions: FfiConverterData.read(from: &buf), 
-                normals: FfiConverterData.read(from: &buf), 
-                uvs: FfiConverterData.read(from: &buf), 
-                colors: FfiConverterData.read(from: &buf), 
-                indices: FfiConverterData.read(from: &buf), 
-                contentHash: FfiConverterString.read(from: &buf), 
-                tangents: FfiConverterData.read(from: &buf), 
-                groups: FfiConverterSequenceTypeTrideGeometryGroup.read(from: &buf), 
-                uvs1: FfiConverterOptionData.read(from: &buf), 
-                topology: FfiConverterString.read(from: &buf), 
-                materialKey: FfiConverterOptionTypeTrideMaterialKey.read(from: &buf), 
-                parts: FfiConverterSequenceTypeTrideDatablockPart.read(from: &buf), 
-                morphTargets: FfiConverterSequenceTypeTrideMorphTarget.read(from: &buf), 
-                bounds: FfiConverterOptionTypeTrideBounds.read(from: &buf), 
-                joints: FfiConverterOptionData.read(from: &buf), 
-                weights: FfiConverterOptionData.read(from: &buf), 
-                skinParts: FfiConverterSequenceTypeTrideSkinPart.read(from: &buf), 
-                attributes: FfiConverterOptionTypeTrideVertexAttributes.read(from: &buf), 
-                stored: FfiConverterOptionTypeTrideStoredStreams.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideDatablockMesh, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.uid, into: &buf)
-        FfiConverterOptionString.write(value.material, into: &buf)
-        FfiConverterOptionTypeTrideMaterialParams.write(value.materialParams, into: &buf)
-        FfiConverterData.write(value.positions, into: &buf)
-        FfiConverterData.write(value.normals, into: &buf)
-        FfiConverterData.write(value.uvs, into: &buf)
-        FfiConverterData.write(value.colors, into: &buf)
-        FfiConverterData.write(value.indices, into: &buf)
-        FfiConverterString.write(value.contentHash, into: &buf)
-        FfiConverterData.write(value.tangents, into: &buf)
-        FfiConverterSequenceTypeTrideGeometryGroup.write(value.groups, into: &buf)
-        FfiConverterOptionData.write(value.uvs1, into: &buf)
-        FfiConverterString.write(value.topology, into: &buf)
-        FfiConverterOptionTypeTrideMaterialKey.write(value.materialKey, into: &buf)
-        FfiConverterSequenceTypeTrideDatablockPart.write(value.parts, into: &buf)
-        FfiConverterSequenceTypeTrideMorphTarget.write(value.morphTargets, into: &buf)
-        FfiConverterOptionTypeTrideBounds.write(value.bounds, into: &buf)
-        FfiConverterOptionData.write(value.joints, into: &buf)
-        FfiConverterOptionData.write(value.weights, into: &buf)
-        FfiConverterSequenceTypeTrideSkinPart.write(value.skinParts, into: &buf)
-        FfiConverterOptionTypeTrideVertexAttributes.write(value.attributes, into: &buf)
-        FfiConverterOptionTypeTrideStoredStreams.write(value.stored, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideDatablockMesh_lift(_ buf: RustBuffer) throws -> TrideDatablockMesh {
-    return try FfiConverterTypeTrideDatablockMesh.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideDatablockMesh_lower(_ value: TrideDatablockMesh) -> RustBuffer {
-    return FfiConverterTypeTrideDatablockMesh.lower(value)
-}
-
-
-/**
- * One point / line / strip primitive of a datablock ([`TrideDatablockMesh::parts`]): the
- * mesh's fields for its own vertices — byte streams as there, its look, key and topology.
- */
-public struct TrideDatablockPart {
-    /**
-     * `"points"`, `"lines"`, `"line_strip"` or `"triangle_strip"`; `"triangles"` / `"lines"`
-     * once a skin over 256 joints cut the strip.
-     */
-    public var topology: String
-    public var material: String?
-    public var materialParams: TrideMaterialParams?
-    public var materialKey: TrideMaterialKey
-    public var positions: Data
-    public var normals: Data
-    public var uvs: Data
-    public var uvs1: Data?
-    public var colors: Data
-    public var tangents: Data
-    public var indices: Data
-    public var morphTargets: [TrideMorphTarget]
-    public var bounds: TrideBounds?
-    /**
-     * Empty without influences.
-     */
-    public var joints: Data
-    public var weights: Data
-    public var skinParts: [TrideSkinPart]
-    /**
-     * As [`TrideDatablockMesh::attributes`]. Additive.
-     */
-    public var attributes: TrideVertexAttributes?
-    /**
-     * As [`TrideDatablockMesh::stored`]. Additive.
-     */
-    public var stored: TrideStoredStreams?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(
-        /**
-         * `"points"`, `"lines"`, `"line_strip"` or `"triangle_strip"`; `"triangles"` / `"lines"`
-         * once a skin over 256 joints cut the strip.
-         */topology: String, material: String?, materialParams: TrideMaterialParams?, materialKey: TrideMaterialKey, positions: Data, normals: Data, uvs: Data, uvs1: Data?, colors: Data, tangents: Data, indices: Data, morphTargets: [TrideMorphTarget], bounds: TrideBounds?, 
-        /**
-         * Empty without influences.
-         */joints: Data, weights: Data, skinParts: [TrideSkinPart], 
-        /**
-         * As [`TrideDatablockMesh::attributes`]. Additive.
-         */attributes: TrideVertexAttributes? = nil, 
-        /**
-         * As [`TrideDatablockMesh::stored`]. Additive.
-         */stored: TrideStoredStreams? = nil) {
-        self.topology = topology
-        self.material = material
-        self.materialParams = materialParams
-        self.materialKey = materialKey
-        self.positions = positions
-        self.normals = normals
-        self.uvs = uvs
-        self.uvs1 = uvs1
-        self.colors = colors
-        self.tangents = tangents
-        self.indices = indices
-        self.morphTargets = morphTargets
-        self.bounds = bounds
-        self.joints = joints
-        self.weights = weights
-        self.skinParts = skinParts
-        self.attributes = attributes
-        self.stored = stored
-    }
-}
-
-
-
-extension TrideDatablockPart: Equatable, Hashable {
-    public static func ==(lhs: TrideDatablockPart, rhs: TrideDatablockPart) -> Bool {
-        if lhs.topology != rhs.topology {
-            return false
-        }
-        if lhs.material != rhs.material {
-            return false
-        }
-        if lhs.materialParams != rhs.materialParams {
-            return false
-        }
-        if lhs.materialKey != rhs.materialKey {
-            return false
-        }
-        if lhs.positions != rhs.positions {
-            return false
-        }
-        if lhs.normals != rhs.normals {
-            return false
-        }
-        if lhs.uvs != rhs.uvs {
-            return false
-        }
-        if lhs.uvs1 != rhs.uvs1 {
-            return false
-        }
-        if lhs.colors != rhs.colors {
-            return false
-        }
-        if lhs.tangents != rhs.tangents {
-            return false
-        }
-        if lhs.indices != rhs.indices {
-            return false
-        }
-        if lhs.morphTargets != rhs.morphTargets {
-            return false
-        }
-        if lhs.bounds != rhs.bounds {
-            return false
-        }
-        if lhs.joints != rhs.joints {
-            return false
-        }
-        if lhs.weights != rhs.weights {
-            return false
-        }
-        if lhs.skinParts != rhs.skinParts {
-            return false
-        }
-        if lhs.attributes != rhs.attributes {
-            return false
-        }
-        if lhs.stored != rhs.stored {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(topology)
-        hasher.combine(material)
-        hasher.combine(materialParams)
-        hasher.combine(materialKey)
-        hasher.combine(positions)
-        hasher.combine(normals)
-        hasher.combine(uvs)
-        hasher.combine(uvs1)
-        hasher.combine(colors)
-        hasher.combine(tangents)
-        hasher.combine(indices)
-        hasher.combine(morphTargets)
-        hasher.combine(bounds)
-        hasher.combine(joints)
-        hasher.combine(weights)
-        hasher.combine(skinParts)
-        hasher.combine(attributes)
-        hasher.combine(stored)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideDatablockPart: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideDatablockPart {
-        return
-            try TrideDatablockPart(
-                topology: FfiConverterString.read(from: &buf), 
-                material: FfiConverterOptionString.read(from: &buf), 
-                materialParams: FfiConverterOptionTypeTrideMaterialParams.read(from: &buf), 
-                materialKey: FfiConverterTypeTrideMaterialKey.read(from: &buf), 
-                positions: FfiConverterData.read(from: &buf), 
-                normals: FfiConverterData.read(from: &buf), 
-                uvs: FfiConverterData.read(from: &buf), 
-                uvs1: FfiConverterOptionData.read(from: &buf), 
-                colors: FfiConverterData.read(from: &buf), 
-                tangents: FfiConverterData.read(from: &buf), 
-                indices: FfiConverterData.read(from: &buf), 
-                morphTargets: FfiConverterSequenceTypeTrideMorphTarget.read(from: &buf), 
-                bounds: FfiConverterOptionTypeTrideBounds.read(from: &buf), 
-                joints: FfiConverterData.read(from: &buf), 
-                weights: FfiConverterData.read(from: &buf), 
-                skinParts: FfiConverterSequenceTypeTrideSkinPart.read(from: &buf), 
-                attributes: FfiConverterOptionTypeTrideVertexAttributes.read(from: &buf), 
-                stored: FfiConverterOptionTypeTrideStoredStreams.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideDatablockPart, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.topology, into: &buf)
-        FfiConverterOptionString.write(value.material, into: &buf)
-        FfiConverterOptionTypeTrideMaterialParams.write(value.materialParams, into: &buf)
-        FfiConverterTypeTrideMaterialKey.write(value.materialKey, into: &buf)
-        FfiConverterData.write(value.positions, into: &buf)
-        FfiConverterData.write(value.normals, into: &buf)
-        FfiConverterData.write(value.uvs, into: &buf)
-        FfiConverterOptionData.write(value.uvs1, into: &buf)
-        FfiConverterData.write(value.colors, into: &buf)
-        FfiConverterData.write(value.tangents, into: &buf)
-        FfiConverterData.write(value.indices, into: &buf)
-        FfiConverterSequenceTypeTrideMorphTarget.write(value.morphTargets, into: &buf)
-        FfiConverterOptionTypeTrideBounds.write(value.bounds, into: &buf)
-        FfiConverterData.write(value.joints, into: &buf)
-        FfiConverterData.write(value.weights, into: &buf)
-        FfiConverterSequenceTypeTrideSkinPart.write(value.skinParts, into: &buf)
-        FfiConverterOptionTypeTrideVertexAttributes.write(value.attributes, into: &buf)
-        FfiConverterOptionTypeTrideStoredStreams.write(value.stored, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideDatablockPart_lift(_ buf: RustBuffer) throws -> TrideDatablockPart {
-    return try FfiConverterTypeTrideDatablockPart.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideDatablockPart_lower(_ value: TrideDatablockPart) -> RustBuffer {
-    return FfiConverterTypeTrideDatablockPart.lower(value)
 }
 
 
@@ -4736,8 +3832,7 @@ public func FfiConverterTypeTrideDynamicResolutionOverride_lower(_ value: TrideD
 
 
 /**
- * The lighting map returned by [`TrideScene::environment`] — the form the native hosts read until
- * they draw [`TrideScene::environment_frame`].
+ * The lighting map returned by [`TrideScene::environment`].
  *
  * The scene's light when a map lights it (the top environment with «lights»): `kind`
  * `"preset" | "custom"`; `name` the preset registry name or the custom retained-blob uid — the
@@ -4863,375 +3958,6 @@ public func FfiConverterTypeTrideEnvironmentDescriptor_lift(_ buf: RustBuffer) t
 #endif
 public func FfiConverterTypeTrideEnvironmentDescriptor_lower(_ value: TrideEnvironmentDescriptor) -> RustBuffer {
     return FfiConverterTypeTrideEnvironmentDescriptor.lower(value)
-}
-
-
-/**
- * What the scene's environments light and show now — [`TrideScene::environment_frame`].
- */
-public struct TrideEnvironmentFrame {
-    public var light: TrideEnvironmentLight
-    public var sky: TrideSkyStack
-    /**
-     * What glass refracts: `sky` with its bottom shown layer opaque.
-     */
-    public var glass: TrideSkyStack
-    /**
-     * The frame has alpha — static for the scene.
-     */
-    public var transparent: Bool
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(light: TrideEnvironmentLight, sky: TrideSkyStack, 
-        /**
-         * What glass refracts: `sky` with its bottom shown layer opaque.
-         */glass: TrideSkyStack, 
-        /**
-         * The frame has alpha — static for the scene.
-         */transparent: Bool) {
-        self.light = light
-        self.sky = sky
-        self.glass = glass
-        self.transparent = transparent
-    }
-}
-
-
-
-extension TrideEnvironmentFrame: Equatable, Hashable {
-    public static func ==(lhs: TrideEnvironmentFrame, rhs: TrideEnvironmentFrame) -> Bool {
-        if lhs.light != rhs.light {
-            return false
-        }
-        if lhs.sky != rhs.sky {
-            return false
-        }
-        if lhs.glass != rhs.glass {
-            return false
-        }
-        if lhs.transparent != rhs.transparent {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(light)
-        hasher.combine(sky)
-        hasher.combine(glass)
-        hasher.combine(transparent)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideEnvironmentFrame: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideEnvironmentFrame {
-        return
-            try TrideEnvironmentFrame(
-                light: FfiConverterTypeTrideEnvironmentLight.read(from: &buf), 
-                sky: FfiConverterTypeTrideSkyStack.read(from: &buf), 
-                glass: FfiConverterTypeTrideSkyStack.read(from: &buf), 
-                transparent: FfiConverterBool.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideEnvironmentFrame, into buf: inout [UInt8]) {
-        FfiConverterTypeTrideEnvironmentLight.write(value.light, into: &buf)
-        FfiConverterTypeTrideSkyStack.write(value.sky, into: &buf)
-        FfiConverterTypeTrideSkyStack.write(value.glass, into: &buf)
-        FfiConverterBool.write(value.transparent, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideEnvironmentFrame_lift(_ buf: RustBuffer) throws -> TrideEnvironmentFrame {
-    return try FfiConverterTypeTrideEnvironmentFrame.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideEnvironmentFrame_lower(_ value: TrideEnvironmentFrame) -> RustBuffer {
-    return FfiConverterTypeTrideEnvironmentFrame.lower(value)
-}
-
-
-/**
- * The environment light: `kind` `"none" | "color" | "map"`; `rgb` for a colour (its `sh0`, with a
- * 1×1 cube of it), `source` for a map; `lux` the `IndirectLight` intensity; `rotation`
- * column-major 3×3.
- */
-public struct TrideEnvironmentLight {
-    public var kind: String
-    public var rgb: [Double]
-    public var source: TrideEnvironmentSourceRef?
-    public var lux: Double
-    public var rotation: [Double]
-    /**
-     * The environment entry that lights (the top one with «lights»), its slug; `None` when none
-     * does. Additive (R-FFIStability).
-     */
-    public var id: String?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(kind: String, rgb: [Double], source: TrideEnvironmentSourceRef?, lux: Double, rotation: [Double], 
-        /**
-         * The environment entry that lights (the top one with «lights»), its slug; `None` when none
-         * does. Additive (R-FFIStability).
-         */id: String? = nil) {
-        self.kind = kind
-        self.rgb = rgb
-        self.source = source
-        self.lux = lux
-        self.rotation = rotation
-        self.id = id
-    }
-}
-
-
-
-extension TrideEnvironmentLight: Equatable, Hashable {
-    public static func ==(lhs: TrideEnvironmentLight, rhs: TrideEnvironmentLight) -> Bool {
-        if lhs.kind != rhs.kind {
-            return false
-        }
-        if lhs.rgb != rhs.rgb {
-            return false
-        }
-        if lhs.source != rhs.source {
-            return false
-        }
-        if lhs.lux != rhs.lux {
-            return false
-        }
-        if lhs.rotation != rhs.rotation {
-            return false
-        }
-        if lhs.id != rhs.id {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(kind)
-        hasher.combine(rgb)
-        hasher.combine(source)
-        hasher.combine(lux)
-        hasher.combine(rotation)
-        hasher.combine(id)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideEnvironmentLight: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideEnvironmentLight {
-        return
-            try TrideEnvironmentLight(
-                kind: FfiConverterString.read(from: &buf), 
-                rgb: FfiConverterSequenceDouble.read(from: &buf), 
-                source: FfiConverterOptionTypeTrideEnvironmentSourceRef.read(from: &buf), 
-                lux: FfiConverterDouble.read(from: &buf), 
-                rotation: FfiConverterSequenceDouble.read(from: &buf), 
-                id: FfiConverterOptionString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideEnvironmentLight, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.kind, into: &buf)
-        FfiConverterSequenceDouble.write(value.rgb, into: &buf)
-        FfiConverterOptionTypeTrideEnvironmentSourceRef.write(value.source, into: &buf)
-        FfiConverterDouble.write(value.lux, into: &buf)
-        FfiConverterSequenceDouble.write(value.rotation, into: &buf)
-        FfiConverterOptionString.write(value.id, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideEnvironmentLight_lift(_ buf: RustBuffer) throws -> TrideEnvironmentLight {
-    return try FfiConverterTypeTrideEnvironmentLight.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideEnvironmentLight_lower(_ value: TrideEnvironmentLight) -> RustBuffer {
-    return FfiConverterTypeTrideEnvironmentLight.lower(value)
-}
-
-
-/**
- * What an environment shows and lights with, flat: `kind` `"color" | "preset" |
- * "custom" | "none"`; `name` the preset name or the custom retained-blob uid (empty for a colour);
- * `color` linear RGB for a colour (empty otherwise).
- */
-public struct TrideEnvironmentSourceRef {
-    public var kind: String
-    public var name: String
-    public var color: [Double]
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(kind: String, name: String, color: [Double]) {
-        self.kind = kind
-        self.name = name
-        self.color = color
-    }
-}
-
-
-
-extension TrideEnvironmentSourceRef: Equatable, Hashable {
-    public static func ==(lhs: TrideEnvironmentSourceRef, rhs: TrideEnvironmentSourceRef) -> Bool {
-        if lhs.kind != rhs.kind {
-            return false
-        }
-        if lhs.name != rhs.name {
-            return false
-        }
-        if lhs.color != rhs.color {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(kind)
-        hasher.combine(name)
-        hasher.combine(color)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideEnvironmentSourceRef: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideEnvironmentSourceRef {
-        return
-            try TrideEnvironmentSourceRef(
-                kind: FfiConverterString.read(from: &buf), 
-                name: FfiConverterString.read(from: &buf), 
-                color: FfiConverterSequenceDouble.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideEnvironmentSourceRef, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.kind, into: &buf)
-        FfiConverterString.write(value.name, into: &buf)
-        FfiConverterSequenceDouble.write(value.color, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideEnvironmentSourceRef_lift(_ buf: RustBuffer) throws -> TrideEnvironmentSourceRef {
-    return try FfiConverterTypeTrideEnvironmentSourceRef.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideEnvironmentSourceRef_lower(_ value: TrideEnvironmentSourceRef) -> RustBuffer {
-    return FfiConverterTypeTrideEnvironmentSourceRef.lower(value)
-}
-
-
-/**
- * Flow coordinates of a point on a generated plant: a pulse with route `r` lights the points whose
- * `route` interval `[lo, hi)` holds `r`, when its head passes `distance`.
- */
-public struct TrideFlowPoint {
-    /**
-     * Metres from the generator origin along the tree.
-     */
-    public var distance: Float
-    /**
-     * Route interval `[lo, hi)` within `[0, 1)`, length 2.
-     */
-    public var route: [Float]
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(
-        /**
-         * Metres from the generator origin along the tree.
-         */distance: Float, 
-        /**
-         * Route interval `[lo, hi)` within `[0, 1)`, length 2.
-         */route: [Float]) {
-        self.distance = distance
-        self.route = route
-    }
-}
-
-
-
-extension TrideFlowPoint: Equatable, Hashable {
-    public static func ==(lhs: TrideFlowPoint, rhs: TrideFlowPoint) -> Bool {
-        if lhs.distance != rhs.distance {
-            return false
-        }
-        if lhs.route != rhs.route {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(distance)
-        hasher.combine(route)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideFlowPoint: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideFlowPoint {
-        return
-            try TrideFlowPoint(
-                distance: FfiConverterFloat.read(from: &buf), 
-                route: FfiConverterSequenceFloat.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideFlowPoint, into buf: inout [UInt8]) {
-        FfiConverterFloat.write(value.distance, into: &buf)
-        FfiConverterSequenceFloat.write(value.route, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideFlowPoint_lift(_ buf: RustBuffer) throws -> TrideFlowPoint {
-    return try FfiConverterTypeTrideFlowPoint.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideFlowPoint_lower(_ value: TrideFlowPoint) -> RustBuffer {
-    return FfiConverterTypeTrideFlowPoint.lower(value)
 }
 
 
@@ -5369,6 +4095,87 @@ public func FfiConverterTypeTrideFogOptions_lower(_ value: TrideFogOptions) -> R
 
 
 /**
+ * A built-in material package the core's table names.
+ */
+public struct TrideFrameBuiltIn {
+    /**
+     * The id the executor asks for (`TRIDE_EXEC_BUILT_IN`).
+     */
+    public var id: UInt32
+    /**
+     * The resource stem, e.g. `tride-generated`.
+     */
+    public var name: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The id the executor asks for (`TRIDE_EXEC_BUILT_IN`).
+         */id: UInt32, 
+        /**
+         * The resource stem, e.g. `tride-generated`.
+         */name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
+
+
+extension TrideFrameBuiltIn: Equatable, Hashable {
+    public static func ==(lhs: TrideFrameBuiltIn, rhs: TrideFrameBuiltIn) -> Bool {
+        if lhs.id != rhs.id {
+            return false
+        }
+        if lhs.name != rhs.name {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(name)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideFrameBuiltIn: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideFrameBuiltIn {
+        return
+            try TrideFrameBuiltIn(
+                id: FfiConverterUInt32.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TrideFrameBuiltIn, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideFrameBuiltIn_lift(_ buf: RustBuffer) throws -> TrideFrameBuiltIn {
+    return try FfiConverterTypeTrideFrameBuiltIn.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideFrameBuiltIn_lower(_ value: TrideFrameBuiltIn) -> RustBuffer {
+    return FfiConverterTypeTrideFrameBuiltIn.lower(value)
+}
+
+
+/**
  * The view's frame counters since it took the scene, as the frame statistics give them (they only
  * grow): wakes the background step was late for, vsyncs the main thread missed, frames the GPU
  * dropped.
@@ -5448,157 +4255,36 @@ public func FfiConverterTypeTrideFrameCounts_lower(_ value: TrideFrameCounts) ->
 
 
 /**
- * Trunk geometry of a generator — pulled after a
- * `/generators/{id}/geometry` mutation announces a new `epoch`.
+ * A handle of the scene's packets and the address it names ([`TrideScene::frame_handles`]).
  */
-public struct TrideGeneratedGeometry {
-    public var id: String
-    public var epoch: UInt64
-    /**
-     * `"triangles"` | `"lines"`.
-     */
-    public var topology: String
-    /**
-     * Little-endian `f32` `xyz` triples as raw bytes (uniffi `bytes` → Swift `Data`, one
-     * memcpy). Element-wise `Vec<f32>` lifting cost ~200 ns/element on iOS — 210 ms per
-     * 80k-vertex re-eval.
-     */
-    public var positions: Data
-    /**
-     * Little-endian `f32` `xyz` triples; empty for `lines`.
-     */
-    public var normals: Data
-    /**
-     * Little-endian `f32` `uv` pairs; empty for `lines`.
-     */
-    public var uvs: Data
-    /**
-     * Little-endian `f32` flow coordinates, 4 per vertex: `distance, routeLo, routeHi, seed`
-     * — the vertex attribute of the flow material.
-     */
-    public var flow: Data
-    /**
-     * Little-endian `f32` linear RGBA per vertex: the trunk's `render.color` ramp,
-     * white on pens; empty = no ramp (the bridge keeps its white slot). It multiplies the
-     * material's base colour.
-     */
-    public var colors: Data
-    /**
-     * Little-endian `u32` indices.
-     */
-    public var indices: Data
-    /**
-     * Draw groups by pen, in index order; empty = one group, the trunk.
-     */
-    public var groups: [TrideGeometryGroup]
-    /**
-     * Little-endian `f32` glTF `TANGENT` (`xyzw`) per vertex, `MikkTSpace`, while the
-     * trunk or a pen draws a normal map; empty otherwise (and for `lines`).
-     */
-    public var tangents: Data
+public struct TrideFrameHandle {
+    public var handle: UInt32
+    public var address: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, epoch: UInt64, 
-        /**
-         * `"triangles"` | `"lines"`.
-         */topology: String, 
-        /**
-         * Little-endian `f32` `xyz` triples as raw bytes (uniffi `bytes` → Swift `Data`, one
-         * memcpy). Element-wise `Vec<f32>` lifting cost ~200 ns/element on iOS — 210 ms per
-         * 80k-vertex re-eval.
-         */positions: Data, 
-        /**
-         * Little-endian `f32` `xyz` triples; empty for `lines`.
-         */normals: Data, 
-        /**
-         * Little-endian `f32` `uv` pairs; empty for `lines`.
-         */uvs: Data, 
-        /**
-         * Little-endian `f32` flow coordinates, 4 per vertex: `distance, routeLo, routeHi, seed`
-         * — the vertex attribute of the flow material.
-         */flow: Data, 
-        /**
-         * Little-endian `f32` linear RGBA per vertex: the trunk's `render.color` ramp,
-         * white on pens; empty = no ramp (the bridge keeps its white slot). It multiplies the
-         * material's base colour.
-         */colors: Data, 
-        /**
-         * Little-endian `u32` indices.
-         */indices: Data, 
-        /**
-         * Draw groups by pen, in index order; empty = one group, the trunk.
-         */groups: [TrideGeometryGroup], 
-        /**
-         * Little-endian `f32` glTF `TANGENT` (`xyzw`) per vertex, `MikkTSpace`, while the
-         * trunk or a pen draws a normal map; empty otherwise (and for `lines`).
-         */tangents: Data) {
-        self.id = id
-        self.epoch = epoch
-        self.topology = topology
-        self.positions = positions
-        self.normals = normals
-        self.uvs = uvs
-        self.flow = flow
-        self.colors = colors
-        self.indices = indices
-        self.groups = groups
-        self.tangents = tangents
+    public init(handle: UInt32, address: String) {
+        self.handle = handle
+        self.address = address
     }
 }
 
 
 
-extension TrideGeneratedGeometry: Equatable, Hashable {
-    public static func ==(lhs: TrideGeneratedGeometry, rhs: TrideGeneratedGeometry) -> Bool {
-        if lhs.id != rhs.id {
+extension TrideFrameHandle: Equatable, Hashable {
+    public static func ==(lhs: TrideFrameHandle, rhs: TrideFrameHandle) -> Bool {
+        if lhs.handle != rhs.handle {
             return false
         }
-        if lhs.epoch != rhs.epoch {
-            return false
-        }
-        if lhs.topology != rhs.topology {
-            return false
-        }
-        if lhs.positions != rhs.positions {
-            return false
-        }
-        if lhs.normals != rhs.normals {
-            return false
-        }
-        if lhs.uvs != rhs.uvs {
-            return false
-        }
-        if lhs.flow != rhs.flow {
-            return false
-        }
-        if lhs.colors != rhs.colors {
-            return false
-        }
-        if lhs.indices != rhs.indices {
-            return false
-        }
-        if lhs.groups != rhs.groups {
-            return false
-        }
-        if lhs.tangents != rhs.tangents {
+        if lhs.address != rhs.address {
             return false
         }
         return true
     }
 
     public func hash(into hasher: inout Hasher) {
-        hasher.combine(id)
-        hasher.combine(epoch)
-        hasher.combine(topology)
-        hasher.combine(positions)
-        hasher.combine(normals)
-        hasher.combine(uvs)
-        hasher.combine(flow)
-        hasher.combine(colors)
-        hasher.combine(indices)
-        hasher.combine(groups)
-        hasher.combine(tangents)
+        hasher.combine(handle)
+        hasher.combine(address)
     }
 }
 
@@ -5606,36 +4292,18 @@ extension TrideGeneratedGeometry: Equatable, Hashable {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeTrideGeneratedGeometry: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideGeneratedGeometry {
+public struct FfiConverterTypeTrideFrameHandle: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideFrameHandle {
         return
-            try TrideGeneratedGeometry(
-                id: FfiConverterString.read(from: &buf), 
-                epoch: FfiConverterUInt64.read(from: &buf), 
-                topology: FfiConverterString.read(from: &buf), 
-                positions: FfiConverterData.read(from: &buf), 
-                normals: FfiConverterData.read(from: &buf), 
-                uvs: FfiConverterData.read(from: &buf), 
-                flow: FfiConverterData.read(from: &buf), 
-                colors: FfiConverterData.read(from: &buf), 
-                indices: FfiConverterData.read(from: &buf), 
-                groups: FfiConverterSequenceTypeTrideGeometryGroup.read(from: &buf), 
-                tangents: FfiConverterData.read(from: &buf)
+            try TrideFrameHandle(
+                handle: FfiConverterUInt32.read(from: &buf), 
+                address: FfiConverterString.read(from: &buf)
         )
     }
 
-    public static func write(_ value: TrideGeneratedGeometry, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.id, into: &buf)
-        FfiConverterUInt64.write(value.epoch, into: &buf)
-        FfiConverterString.write(value.topology, into: &buf)
-        FfiConverterData.write(value.positions, into: &buf)
-        FfiConverterData.write(value.normals, into: &buf)
-        FfiConverterData.write(value.uvs, into: &buf)
-        FfiConverterData.write(value.flow, into: &buf)
-        FfiConverterData.write(value.colors, into: &buf)
-        FfiConverterData.write(value.indices, into: &buf)
-        FfiConverterSequenceTypeTrideGeometryGroup.write(value.groups, into: &buf)
-        FfiConverterData.write(value.tangents, into: &buf)
+    public static func write(_ value: TrideFrameHandle, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.handle, into: &buf)
+        FfiConverterString.write(value.address, into: &buf)
     }
 }
 
@@ -5643,15 +4311,92 @@ public struct FfiConverterTypeTrideGeneratedGeometry: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTrideGeneratedGeometry_lift(_ buf: RustBuffer) throws -> TrideGeneratedGeometry {
-    return try FfiConverterTypeTrideGeneratedGeometry.lift(buf)
+public func FfiConverterTypeTrideFrameHandle_lift(_ buf: RustBuffer) throws -> TrideFrameHandle {
+    return try FfiConverterTypeTrideFrameHandle.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTrideGeneratedGeometry_lower(_ value: TrideGeneratedGeometry) -> RustBuffer {
-    return FfiConverterTypeTrideGeneratedGeometry.lower(value)
+public func FfiConverterTypeTrideFrameHandle_lower(_ value: TrideFrameHandle) -> RustBuffer {
+    return FfiConverterTypeTrideFrameHandle.lower(value)
+}
+
+
+/**
+ * A scene problem of the frame executor ([`TrideScene::frame_problems`]).
+ */
+public struct TrideFrameProblem {
+    public var pointer: String
+    public var code: String
+    public var message: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(pointer: String, code: String, message: String) {
+        self.pointer = pointer
+        self.code = code
+        self.message = message
+    }
+}
+
+
+
+extension TrideFrameProblem: Equatable, Hashable {
+    public static func ==(lhs: TrideFrameProblem, rhs: TrideFrameProblem) -> Bool {
+        if lhs.pointer != rhs.pointer {
+            return false
+        }
+        if lhs.code != rhs.code {
+            return false
+        }
+        if lhs.message != rhs.message {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(pointer)
+        hasher.combine(code)
+        hasher.combine(message)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrideFrameProblem: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideFrameProblem {
+        return
+            try TrideFrameProblem(
+                pointer: FfiConverterString.read(from: &buf), 
+                code: FfiConverterString.read(from: &buf), 
+                message: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TrideFrameProblem, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.pointer, into: &buf)
+        FfiConverterString.write(value.code, into: &buf)
+        FfiConverterString.write(value.message, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideFrameProblem_lift(_ buf: RustBuffer) throws -> TrideFrameProblem {
+    return try FfiConverterTypeTrideFrameProblem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrideFrameProblem_lower(_ value: TrideFrameProblem) -> RustBuffer {
+    return FfiConverterTypeTrideFrameProblem.lower(value)
 }
 
 
@@ -5833,153 +4578,10 @@ public func FfiConverterTypeTrideGeneratorDescriptor_lower(_ value: TrideGenerat
 
 
 /**
- * One draw group of a [`TrideGeneratedGeometry`]: a range of `indices` drawn with
- * one material — a primitive of the same renderable. Group 0 is the trunk (the generator's own
- * material and pulse look); a pen without a palette slug wears the trunk's PLAIN material.
- */
-public struct TrideGeometryGroup {
-    /**
-     * Palette slug of the pen (`materialOverrides[].id`); `None` = the trunk's material.
-     */
-    public var material: String?
-    /**
-     * `materialOverrides[]` entry for `material`; `None` when unset or not in the palette.
-     */
-    public var materialParams: TrideMaterialParams?
-    public var indexStart: UInt32
-    public var indexCount: UInt32
-    /**
-     * A datablock mesh's group: gltfio's ubershader key of its primitive; `None` on a
-     * generator's trunk. Additive (R-FFIStability).
-     */
-    public var materialKey: TrideMaterialKey?
-    /**
-     * A datablock mesh's group: its mesh's `topology`; `None` on a generator's trunk. Additive.
-     */
-    public var topology: String?
-    /**
-     * A datablock mesh's group: which attributes its primitive carries in the file — the rows
-     * of the others are padding, never framed from. `None` on a generator's trunk. Additive.
-     */
-    public var attributes: TrideVertexAttributes?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(
-        /**
-         * Palette slug of the pen (`materialOverrides[].id`); `None` = the trunk's material.
-         */material: String?, 
-        /**
-         * `materialOverrides[]` entry for `material`; `None` when unset or not in the palette.
-         */materialParams: TrideMaterialParams?, indexStart: UInt32, indexCount: UInt32, 
-        /**
-         * A datablock mesh's group: gltfio's ubershader key of its primitive; `None` on a
-         * generator's trunk. Additive (R-FFIStability).
-         */materialKey: TrideMaterialKey? = nil, 
-        /**
-         * A datablock mesh's group: its mesh's `topology`; `None` on a generator's trunk. Additive.
-         */topology: String? = nil, 
-        /**
-         * A datablock mesh's group: which attributes its primitive carries in the file — the rows
-         * of the others are padding, never framed from. `None` on a generator's trunk. Additive.
-         */attributes: TrideVertexAttributes? = nil) {
-        self.material = material
-        self.materialParams = materialParams
-        self.indexStart = indexStart
-        self.indexCount = indexCount
-        self.materialKey = materialKey
-        self.topology = topology
-        self.attributes = attributes
-    }
-}
-
-
-
-extension TrideGeometryGroup: Equatable, Hashable {
-    public static func ==(lhs: TrideGeometryGroup, rhs: TrideGeometryGroup) -> Bool {
-        if lhs.material != rhs.material {
-            return false
-        }
-        if lhs.materialParams != rhs.materialParams {
-            return false
-        }
-        if lhs.indexStart != rhs.indexStart {
-            return false
-        }
-        if lhs.indexCount != rhs.indexCount {
-            return false
-        }
-        if lhs.materialKey != rhs.materialKey {
-            return false
-        }
-        if lhs.topology != rhs.topology {
-            return false
-        }
-        if lhs.attributes != rhs.attributes {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(material)
-        hasher.combine(materialParams)
-        hasher.combine(indexStart)
-        hasher.combine(indexCount)
-        hasher.combine(materialKey)
-        hasher.combine(topology)
-        hasher.combine(attributes)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideGeometryGroup: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideGeometryGroup {
-        return
-            try TrideGeometryGroup(
-                material: FfiConverterOptionString.read(from: &buf), 
-                materialParams: FfiConverterOptionTypeTrideMaterialParams.read(from: &buf), 
-                indexStart: FfiConverterUInt32.read(from: &buf), 
-                indexCount: FfiConverterUInt32.read(from: &buf), 
-                materialKey: FfiConverterOptionTypeTrideMaterialKey.read(from: &buf), 
-                topology: FfiConverterOptionString.read(from: &buf), 
-                attributes: FfiConverterOptionTypeTrideVertexAttributes.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideGeometryGroup, into buf: inout [UInt8]) {
-        FfiConverterOptionString.write(value.material, into: &buf)
-        FfiConverterOptionTypeTrideMaterialParams.write(value.materialParams, into: &buf)
-        FfiConverterUInt32.write(value.indexStart, into: &buf)
-        FfiConverterUInt32.write(value.indexCount, into: &buf)
-        FfiConverterOptionTypeTrideMaterialKey.write(value.materialKey, into: &buf)
-        FfiConverterOptionString.write(value.topology, into: &buf)
-        FfiConverterOptionTypeTrideVertexAttributes.write(value.attributes, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideGeometryGroup_lift(_ buf: RustBuffer) throws -> TrideGeometryGroup {
-    return try FfiConverterTypeTrideGeometryGroup.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideGeometryGroup_lower(_ value: TrideGeometryGroup) -> RustBuffer {
-    return FfiConverterTypeTrideGeometryGroup.lower(value)
-}
-
-
-/**
- * The camera a host draws through when it is not the scene's active camera: world
- * position, unit quaternion `(qx, qy, qz, qw)`, vertical field of view in radians.
+ * The host's own camera: world position, unit quaternion `(qx, qy, qz, qw)`, vertical field of
+ * view in radians, and what the host says of it. The core chooses which camera the scene is seen
+ * through — a camera that looks, else the scene's known active camera, else a camera that frames —
+ * and the frame is drawn through it.
  */
 public struct TrideHostCamera {
     public var x: Float
@@ -5990,10 +4592,19 @@ public struct TrideHostCamera {
     public var qz: Float
     public var qw: Float
     public var yfov: Float
+    /**
+     * `false` (the default) — the host looks through it (a free camera); `true` — it frames
+     * the scene until the scene shows a known camera of its own.
+     */
+    public var framing: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(x: Float, y: Float, z: Float, qx: Float, qy: Float, qz: Float, qw: Float, yfov: Float) {
+    public init(x: Float, y: Float, z: Float, qx: Float, qy: Float, qz: Float, qw: Float, yfov: Float, 
+        /**
+         * `false` (the default) — the host looks through it (a free camera); `true` — it frames
+         * the scene until the scene shows a known camera of its own.
+         */framing: Bool = false) {
         self.x = x
         self.y = y
         self.z = z
@@ -6002,6 +4613,7 @@ public struct TrideHostCamera {
         self.qz = qz
         self.qw = qw
         self.yfov = yfov
+        self.framing = framing
     }
 }
 
@@ -6033,6 +4645,9 @@ extension TrideHostCamera: Equatable, Hashable {
         if lhs.yfov != rhs.yfov {
             return false
         }
+        if lhs.framing != rhs.framing {
+            return false
+        }
         return true
     }
 
@@ -6045,6 +4660,7 @@ extension TrideHostCamera: Equatable, Hashable {
         hasher.combine(qz)
         hasher.combine(qw)
         hasher.combine(yfov)
+        hasher.combine(framing)
     }
 }
 
@@ -6063,7 +4679,8 @@ public struct FfiConverterTypeTrideHostCamera: FfiConverterRustBuffer {
                 qy: FfiConverterFloat.read(from: &buf), 
                 qz: FfiConverterFloat.read(from: &buf), 
                 qw: FfiConverterFloat.read(from: &buf), 
-                yfov: FfiConverterFloat.read(from: &buf)
+                yfov: FfiConverterFloat.read(from: &buf), 
+                framing: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -6076,6 +4693,7 @@ public struct FfiConverterTypeTrideHostCamera: FfiConverterRustBuffer {
         FfiConverterFloat.write(value.qz, into: &buf)
         FfiConverterFloat.write(value.qw, into: &buf)
         FfiConverterFloat.write(value.yfov, into: &buf)
+        FfiConverterBool.write(value.framing, into: &buf)
     }
 }
 
@@ -6369,9 +4987,8 @@ public func FfiConverterTypeTrideInputMapping_lower(_ value: TrideInputMapping) 
 
 
 /**
- * A node material's generated material on one family: the host loads its package
- * ([`TrideScene::asset_bytes`] of `package_uri`, checked with [`material_package_info`]) in place
- * of the built-in material and fills its uniforms from [`TrideScene::material_graph_values`].
+ * A node material's generated material on one family: the package drawn in place of the built-in
+ * material ([`TrideScene::asset_bytes`] of `package_uri`, checked with [`material_package_info`]).
  */
 public struct TrideMaterialGraph {
     /**
@@ -6410,9 +5027,8 @@ public struct TrideMaterialGraph {
      */
     public var requires: [String]
     /**
-     * It samples `instanceColors` (a Clone Field node on instances): every batch binds
-     * [`TrideScene::generator_module_colors`] of its key as an RGBA16F `sampler2d` — width 1, one
-     * row per instance (the transforms texture's rows), filter NEAREST.
+     * It samples `instanceColors` (a Clone Field node on instances): an RGBA16F `sampler2d` of
+     * width 1, one row per instance (the transforms texture's rows), filter NEAREST.
      */
     public var instanceColors: Bool
     /**
@@ -6456,9 +5072,8 @@ public struct TrideMaterialGraph {
          * Vertex attributes it reads: `"color"`, `"uv0"`, `"uv1"`.
          */requires: [String], 
         /**
-         * It samples `instanceColors` (a Clone Field node on instances): every batch binds
-         * [`TrideScene::generator_module_colors`] of its key as an RGBA16F `sampler2d` — width 1, one
-         * row per instance (the transforms texture's rows), filter NEAREST.
+         * It samples `instanceColors` (a Clone Field node on instances): an RGBA16F `sampler2d` of
+         * width 1, one row per instance (the transforms texture's rows), filter NEAREST.
          */instanceColors: Bool, 
         /**
          * Texture arrays in sampler order.
@@ -6809,8 +5424,8 @@ public func FfiConverterTypeTrideMaterialGraphParam_lower(_ value: TrideMaterial
 
 /**
  * A graph material that draws `family` through the built-in path: `code` is
- * `material.package-stale`, `material.package-version` or `material.package-missing`; `message`
- * is in the author's words — the same on every host — for the app's problem channel.
+ * `material.package-stale`, `material.package-version`, `material.package-missing`,
+ * `material.package-refused` or `material.picture-refused`; `message` is in the author's words — the same on every host — for the app's problem channel.
  */
 public struct TrideMaterialGraphProblem {
     public var slug: String
@@ -6891,594 +5506,6 @@ public func FfiConverterTypeTrideMaterialGraphProblem_lift(_ buf: RustBuffer) th
 #endif
 public func FfiConverterTypeTrideMaterialGraphProblem_lower(_ value: TrideMaterialGraphProblem) -> RustBuffer {
     return FfiConverterTypeTrideMaterialGraphProblem.lower(value)
-}
-
-
-/**
- * A uniform's value: 1, 3 or 4 lanes. `maskThreshold` goes through `setMaskThreshold`.
- */
-public struct TrideMaterialGraphValue {
-    public var name: String
-    public var values: [Double]
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(name: String, values: [Double]) {
-        self.name = name
-        self.values = values
-    }
-}
-
-
-
-extension TrideMaterialGraphValue: Equatable, Hashable {
-    public static func ==(lhs: TrideMaterialGraphValue, rhs: TrideMaterialGraphValue) -> Bool {
-        if lhs.name != rhs.name {
-            return false
-        }
-        if lhs.values != rhs.values {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(name)
-        hasher.combine(values)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideMaterialGraphValue: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideMaterialGraphValue {
-        return
-            try TrideMaterialGraphValue(
-                name: FfiConverterString.read(from: &buf), 
-                values: FfiConverterSequenceDouble.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideMaterialGraphValue, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.name, into: &buf)
-        FfiConverterSequenceDouble.write(value.values, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideMaterialGraphValue_lift(_ buf: RustBuffer) throws -> TrideMaterialGraphValue {
-    return try FfiConverterTypeTrideMaterialGraphValue.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideMaterialGraphValue_lower(_ value: TrideMaterialGraphValue) -> RustBuffer {
-    return FfiConverterTypeTrideMaterialGraphValue.lower(value)
-}
-
-
-/**
- * Filament 1.81.0's `gltfio::MaterialKey` (`MaterialProvider.h:52-126`), field for field: what
- * the host passes to `UbershaderProvider::createMaterialInstance` — the key gltfio's
- * `getMaterialKey` computes for the primitive (`alpha_mode`: `opaque` / `mask` / `blend`).
- */
-public struct TrideMaterialKey {
-    public var doubleSided: Bool
-    public var unlit: Bool
-    public var hasVertexColors: Bool
-    public var hasBaseColorTexture: Bool
-    public var hasNormalTexture: Bool
-    public var hasOcclusionTexture: Bool
-    public var hasEmissiveTexture: Bool
-    public var useSpecularGlossiness: Bool
-    public var alphaMode: String
-    public var enableDiagnostics: Bool
-    public var hasMetallicRoughnessTexture: Bool
-    public var metallicRoughnessUv: UInt8
-    public var baseColorUv: UInt8
-    public var hasClearCoatTexture: Bool
-    public var clearCoatUv: UInt8
-    public var hasClearCoatRoughnessTexture: Bool
-    public var clearCoatRoughnessUv: UInt8
-    public var hasClearCoatNormalTexture: Bool
-    public var clearCoatNormalUv: UInt8
-    public var hasClearCoat: Bool
-    public var hasTransmission: Bool
-    public var hasTextureTransforms: Bool
-    public var emissiveUv: UInt8
-    public var aoUv: UInt8
-    public var normalUv: UInt8
-    public var hasTransmissionTexture: Bool
-    public var transmissionUv: UInt8
-    public var hasSheenColorTexture: Bool
-    public var sheenColorUv: UInt8
-    public var hasSheenRoughnessTexture: Bool
-    public var sheenRoughnessUv: UInt8
-    public var hasVolumeThicknessTexture: Bool
-    public var volumeThicknessUv: UInt8
-    public var hasSheen: Bool
-    public var hasIor: Bool
-    public var hasVolume: Bool
-    public var hasDispersion: Bool
-    public var hasSpecular: Bool
-    public var hasSpecularTexture: Bool
-    public var hasSpecularColorTexture: Bool
-    public var specularTextureUv: UInt8
-    public var specularColorTextureUv: UInt8
-    public var hasRetroreflection: Bool
-    public var hasRetroreflectionTexture: Bool
-    public var retroreflectionUv: UInt8
-    public var hasIridescenceTexture: Bool
-    public var iridescenceUv: UInt8
-    public var hasIridescenceThicknessTexture: Bool
-    public var iridescenceThicknessUv: UInt8
-    public var hasIridescence: Bool
-    public var anisotropyUv: UInt8
-    public var hasAnisotropyTexture: Bool
-    public var diffuseTransmissionUv: UInt8
-    public var hasAnisotropy: Bool
-    public var diffuseTransmissionColorUv: UInt8
-    public var hasDiffuseTransmissionTexture: Bool
-    public var hasDiffuseTransmissionColorTexture: Bool
-    public var hasDiffuseTransmission: Bool
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(doubleSided: Bool, unlit: Bool, hasVertexColors: Bool, hasBaseColorTexture: Bool, hasNormalTexture: Bool, hasOcclusionTexture: Bool, hasEmissiveTexture: Bool, useSpecularGlossiness: Bool, alphaMode: String, enableDiagnostics: Bool, hasMetallicRoughnessTexture: Bool, metallicRoughnessUv: UInt8, baseColorUv: UInt8, hasClearCoatTexture: Bool, clearCoatUv: UInt8, hasClearCoatRoughnessTexture: Bool, clearCoatRoughnessUv: UInt8, hasClearCoatNormalTexture: Bool, clearCoatNormalUv: UInt8, hasClearCoat: Bool, hasTransmission: Bool, hasTextureTransforms: Bool, emissiveUv: UInt8, aoUv: UInt8, normalUv: UInt8, hasTransmissionTexture: Bool, transmissionUv: UInt8, hasSheenColorTexture: Bool, sheenColorUv: UInt8, hasSheenRoughnessTexture: Bool, sheenRoughnessUv: UInt8, hasVolumeThicknessTexture: Bool, volumeThicknessUv: UInt8, hasSheen: Bool, hasIor: Bool, hasVolume: Bool, hasDispersion: Bool, hasSpecular: Bool, hasSpecularTexture: Bool, hasSpecularColorTexture: Bool, specularTextureUv: UInt8, specularColorTextureUv: UInt8, hasRetroreflection: Bool, hasRetroreflectionTexture: Bool, retroreflectionUv: UInt8, hasIridescenceTexture: Bool, iridescenceUv: UInt8, hasIridescenceThicknessTexture: Bool, iridescenceThicknessUv: UInt8, hasIridescence: Bool, anisotropyUv: UInt8, hasAnisotropyTexture: Bool, diffuseTransmissionUv: UInt8, hasAnisotropy: Bool, diffuseTransmissionColorUv: UInt8, hasDiffuseTransmissionTexture: Bool, hasDiffuseTransmissionColorTexture: Bool, hasDiffuseTransmission: Bool) {
-        self.doubleSided = doubleSided
-        self.unlit = unlit
-        self.hasVertexColors = hasVertexColors
-        self.hasBaseColorTexture = hasBaseColorTexture
-        self.hasNormalTexture = hasNormalTexture
-        self.hasOcclusionTexture = hasOcclusionTexture
-        self.hasEmissiveTexture = hasEmissiveTexture
-        self.useSpecularGlossiness = useSpecularGlossiness
-        self.alphaMode = alphaMode
-        self.enableDiagnostics = enableDiagnostics
-        self.hasMetallicRoughnessTexture = hasMetallicRoughnessTexture
-        self.metallicRoughnessUv = metallicRoughnessUv
-        self.baseColorUv = baseColorUv
-        self.hasClearCoatTexture = hasClearCoatTexture
-        self.clearCoatUv = clearCoatUv
-        self.hasClearCoatRoughnessTexture = hasClearCoatRoughnessTexture
-        self.clearCoatRoughnessUv = clearCoatRoughnessUv
-        self.hasClearCoatNormalTexture = hasClearCoatNormalTexture
-        self.clearCoatNormalUv = clearCoatNormalUv
-        self.hasClearCoat = hasClearCoat
-        self.hasTransmission = hasTransmission
-        self.hasTextureTransforms = hasTextureTransforms
-        self.emissiveUv = emissiveUv
-        self.aoUv = aoUv
-        self.normalUv = normalUv
-        self.hasTransmissionTexture = hasTransmissionTexture
-        self.transmissionUv = transmissionUv
-        self.hasSheenColorTexture = hasSheenColorTexture
-        self.sheenColorUv = sheenColorUv
-        self.hasSheenRoughnessTexture = hasSheenRoughnessTexture
-        self.sheenRoughnessUv = sheenRoughnessUv
-        self.hasVolumeThicknessTexture = hasVolumeThicknessTexture
-        self.volumeThicknessUv = volumeThicknessUv
-        self.hasSheen = hasSheen
-        self.hasIor = hasIor
-        self.hasVolume = hasVolume
-        self.hasDispersion = hasDispersion
-        self.hasSpecular = hasSpecular
-        self.hasSpecularTexture = hasSpecularTexture
-        self.hasSpecularColorTexture = hasSpecularColorTexture
-        self.specularTextureUv = specularTextureUv
-        self.specularColorTextureUv = specularColorTextureUv
-        self.hasRetroreflection = hasRetroreflection
-        self.hasRetroreflectionTexture = hasRetroreflectionTexture
-        self.retroreflectionUv = retroreflectionUv
-        self.hasIridescenceTexture = hasIridescenceTexture
-        self.iridescenceUv = iridescenceUv
-        self.hasIridescenceThicknessTexture = hasIridescenceThicknessTexture
-        self.iridescenceThicknessUv = iridescenceThicknessUv
-        self.hasIridescence = hasIridescence
-        self.anisotropyUv = anisotropyUv
-        self.hasAnisotropyTexture = hasAnisotropyTexture
-        self.diffuseTransmissionUv = diffuseTransmissionUv
-        self.hasAnisotropy = hasAnisotropy
-        self.diffuseTransmissionColorUv = diffuseTransmissionColorUv
-        self.hasDiffuseTransmissionTexture = hasDiffuseTransmissionTexture
-        self.hasDiffuseTransmissionColorTexture = hasDiffuseTransmissionColorTexture
-        self.hasDiffuseTransmission = hasDiffuseTransmission
-    }
-}
-
-
-
-extension TrideMaterialKey: Equatable, Hashable {
-    public static func ==(lhs: TrideMaterialKey, rhs: TrideMaterialKey) -> Bool {
-        if lhs.doubleSided != rhs.doubleSided {
-            return false
-        }
-        if lhs.unlit != rhs.unlit {
-            return false
-        }
-        if lhs.hasVertexColors != rhs.hasVertexColors {
-            return false
-        }
-        if lhs.hasBaseColorTexture != rhs.hasBaseColorTexture {
-            return false
-        }
-        if lhs.hasNormalTexture != rhs.hasNormalTexture {
-            return false
-        }
-        if lhs.hasOcclusionTexture != rhs.hasOcclusionTexture {
-            return false
-        }
-        if lhs.hasEmissiveTexture != rhs.hasEmissiveTexture {
-            return false
-        }
-        if lhs.useSpecularGlossiness != rhs.useSpecularGlossiness {
-            return false
-        }
-        if lhs.alphaMode != rhs.alphaMode {
-            return false
-        }
-        if lhs.enableDiagnostics != rhs.enableDiagnostics {
-            return false
-        }
-        if lhs.hasMetallicRoughnessTexture != rhs.hasMetallicRoughnessTexture {
-            return false
-        }
-        if lhs.metallicRoughnessUv != rhs.metallicRoughnessUv {
-            return false
-        }
-        if lhs.baseColorUv != rhs.baseColorUv {
-            return false
-        }
-        if lhs.hasClearCoatTexture != rhs.hasClearCoatTexture {
-            return false
-        }
-        if lhs.clearCoatUv != rhs.clearCoatUv {
-            return false
-        }
-        if lhs.hasClearCoatRoughnessTexture != rhs.hasClearCoatRoughnessTexture {
-            return false
-        }
-        if lhs.clearCoatRoughnessUv != rhs.clearCoatRoughnessUv {
-            return false
-        }
-        if lhs.hasClearCoatNormalTexture != rhs.hasClearCoatNormalTexture {
-            return false
-        }
-        if lhs.clearCoatNormalUv != rhs.clearCoatNormalUv {
-            return false
-        }
-        if lhs.hasClearCoat != rhs.hasClearCoat {
-            return false
-        }
-        if lhs.hasTransmission != rhs.hasTransmission {
-            return false
-        }
-        if lhs.hasTextureTransforms != rhs.hasTextureTransforms {
-            return false
-        }
-        if lhs.emissiveUv != rhs.emissiveUv {
-            return false
-        }
-        if lhs.aoUv != rhs.aoUv {
-            return false
-        }
-        if lhs.normalUv != rhs.normalUv {
-            return false
-        }
-        if lhs.hasTransmissionTexture != rhs.hasTransmissionTexture {
-            return false
-        }
-        if lhs.transmissionUv != rhs.transmissionUv {
-            return false
-        }
-        if lhs.hasSheenColorTexture != rhs.hasSheenColorTexture {
-            return false
-        }
-        if lhs.sheenColorUv != rhs.sheenColorUv {
-            return false
-        }
-        if lhs.hasSheenRoughnessTexture != rhs.hasSheenRoughnessTexture {
-            return false
-        }
-        if lhs.sheenRoughnessUv != rhs.sheenRoughnessUv {
-            return false
-        }
-        if lhs.hasVolumeThicknessTexture != rhs.hasVolumeThicknessTexture {
-            return false
-        }
-        if lhs.volumeThicknessUv != rhs.volumeThicknessUv {
-            return false
-        }
-        if lhs.hasSheen != rhs.hasSheen {
-            return false
-        }
-        if lhs.hasIor != rhs.hasIor {
-            return false
-        }
-        if lhs.hasVolume != rhs.hasVolume {
-            return false
-        }
-        if lhs.hasDispersion != rhs.hasDispersion {
-            return false
-        }
-        if lhs.hasSpecular != rhs.hasSpecular {
-            return false
-        }
-        if lhs.hasSpecularTexture != rhs.hasSpecularTexture {
-            return false
-        }
-        if lhs.hasSpecularColorTexture != rhs.hasSpecularColorTexture {
-            return false
-        }
-        if lhs.specularTextureUv != rhs.specularTextureUv {
-            return false
-        }
-        if lhs.specularColorTextureUv != rhs.specularColorTextureUv {
-            return false
-        }
-        if lhs.hasRetroreflection != rhs.hasRetroreflection {
-            return false
-        }
-        if lhs.hasRetroreflectionTexture != rhs.hasRetroreflectionTexture {
-            return false
-        }
-        if lhs.retroreflectionUv != rhs.retroreflectionUv {
-            return false
-        }
-        if lhs.hasIridescenceTexture != rhs.hasIridescenceTexture {
-            return false
-        }
-        if lhs.iridescenceUv != rhs.iridescenceUv {
-            return false
-        }
-        if lhs.hasIridescenceThicknessTexture != rhs.hasIridescenceThicknessTexture {
-            return false
-        }
-        if lhs.iridescenceThicknessUv != rhs.iridescenceThicknessUv {
-            return false
-        }
-        if lhs.hasIridescence != rhs.hasIridescence {
-            return false
-        }
-        if lhs.anisotropyUv != rhs.anisotropyUv {
-            return false
-        }
-        if lhs.hasAnisotropyTexture != rhs.hasAnisotropyTexture {
-            return false
-        }
-        if lhs.diffuseTransmissionUv != rhs.diffuseTransmissionUv {
-            return false
-        }
-        if lhs.hasAnisotropy != rhs.hasAnisotropy {
-            return false
-        }
-        if lhs.diffuseTransmissionColorUv != rhs.diffuseTransmissionColorUv {
-            return false
-        }
-        if lhs.hasDiffuseTransmissionTexture != rhs.hasDiffuseTransmissionTexture {
-            return false
-        }
-        if lhs.hasDiffuseTransmissionColorTexture != rhs.hasDiffuseTransmissionColorTexture {
-            return false
-        }
-        if lhs.hasDiffuseTransmission != rhs.hasDiffuseTransmission {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(doubleSided)
-        hasher.combine(unlit)
-        hasher.combine(hasVertexColors)
-        hasher.combine(hasBaseColorTexture)
-        hasher.combine(hasNormalTexture)
-        hasher.combine(hasOcclusionTexture)
-        hasher.combine(hasEmissiveTexture)
-        hasher.combine(useSpecularGlossiness)
-        hasher.combine(alphaMode)
-        hasher.combine(enableDiagnostics)
-        hasher.combine(hasMetallicRoughnessTexture)
-        hasher.combine(metallicRoughnessUv)
-        hasher.combine(baseColorUv)
-        hasher.combine(hasClearCoatTexture)
-        hasher.combine(clearCoatUv)
-        hasher.combine(hasClearCoatRoughnessTexture)
-        hasher.combine(clearCoatRoughnessUv)
-        hasher.combine(hasClearCoatNormalTexture)
-        hasher.combine(clearCoatNormalUv)
-        hasher.combine(hasClearCoat)
-        hasher.combine(hasTransmission)
-        hasher.combine(hasTextureTransforms)
-        hasher.combine(emissiveUv)
-        hasher.combine(aoUv)
-        hasher.combine(normalUv)
-        hasher.combine(hasTransmissionTexture)
-        hasher.combine(transmissionUv)
-        hasher.combine(hasSheenColorTexture)
-        hasher.combine(sheenColorUv)
-        hasher.combine(hasSheenRoughnessTexture)
-        hasher.combine(sheenRoughnessUv)
-        hasher.combine(hasVolumeThicknessTexture)
-        hasher.combine(volumeThicknessUv)
-        hasher.combine(hasSheen)
-        hasher.combine(hasIor)
-        hasher.combine(hasVolume)
-        hasher.combine(hasDispersion)
-        hasher.combine(hasSpecular)
-        hasher.combine(hasSpecularTexture)
-        hasher.combine(hasSpecularColorTexture)
-        hasher.combine(specularTextureUv)
-        hasher.combine(specularColorTextureUv)
-        hasher.combine(hasRetroreflection)
-        hasher.combine(hasRetroreflectionTexture)
-        hasher.combine(retroreflectionUv)
-        hasher.combine(hasIridescenceTexture)
-        hasher.combine(iridescenceUv)
-        hasher.combine(hasIridescenceThicknessTexture)
-        hasher.combine(iridescenceThicknessUv)
-        hasher.combine(hasIridescence)
-        hasher.combine(anisotropyUv)
-        hasher.combine(hasAnisotropyTexture)
-        hasher.combine(diffuseTransmissionUv)
-        hasher.combine(hasAnisotropy)
-        hasher.combine(diffuseTransmissionColorUv)
-        hasher.combine(hasDiffuseTransmissionTexture)
-        hasher.combine(hasDiffuseTransmissionColorTexture)
-        hasher.combine(hasDiffuseTransmission)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideMaterialKey: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideMaterialKey {
-        return
-            try TrideMaterialKey(
-                doubleSided: FfiConverterBool.read(from: &buf), 
-                unlit: FfiConverterBool.read(from: &buf), 
-                hasVertexColors: FfiConverterBool.read(from: &buf), 
-                hasBaseColorTexture: FfiConverterBool.read(from: &buf), 
-                hasNormalTexture: FfiConverterBool.read(from: &buf), 
-                hasOcclusionTexture: FfiConverterBool.read(from: &buf), 
-                hasEmissiveTexture: FfiConverterBool.read(from: &buf), 
-                useSpecularGlossiness: FfiConverterBool.read(from: &buf), 
-                alphaMode: FfiConverterString.read(from: &buf), 
-                enableDiagnostics: FfiConverterBool.read(from: &buf), 
-                hasMetallicRoughnessTexture: FfiConverterBool.read(from: &buf), 
-                metallicRoughnessUv: FfiConverterUInt8.read(from: &buf), 
-                baseColorUv: FfiConverterUInt8.read(from: &buf), 
-                hasClearCoatTexture: FfiConverterBool.read(from: &buf), 
-                clearCoatUv: FfiConverterUInt8.read(from: &buf), 
-                hasClearCoatRoughnessTexture: FfiConverterBool.read(from: &buf), 
-                clearCoatRoughnessUv: FfiConverterUInt8.read(from: &buf), 
-                hasClearCoatNormalTexture: FfiConverterBool.read(from: &buf), 
-                clearCoatNormalUv: FfiConverterUInt8.read(from: &buf), 
-                hasClearCoat: FfiConverterBool.read(from: &buf), 
-                hasTransmission: FfiConverterBool.read(from: &buf), 
-                hasTextureTransforms: FfiConverterBool.read(from: &buf), 
-                emissiveUv: FfiConverterUInt8.read(from: &buf), 
-                aoUv: FfiConverterUInt8.read(from: &buf), 
-                normalUv: FfiConverterUInt8.read(from: &buf), 
-                hasTransmissionTexture: FfiConverterBool.read(from: &buf), 
-                transmissionUv: FfiConverterUInt8.read(from: &buf), 
-                hasSheenColorTexture: FfiConverterBool.read(from: &buf), 
-                sheenColorUv: FfiConverterUInt8.read(from: &buf), 
-                hasSheenRoughnessTexture: FfiConverterBool.read(from: &buf), 
-                sheenRoughnessUv: FfiConverterUInt8.read(from: &buf), 
-                hasVolumeThicknessTexture: FfiConverterBool.read(from: &buf), 
-                volumeThicknessUv: FfiConverterUInt8.read(from: &buf), 
-                hasSheen: FfiConverterBool.read(from: &buf), 
-                hasIor: FfiConverterBool.read(from: &buf), 
-                hasVolume: FfiConverterBool.read(from: &buf), 
-                hasDispersion: FfiConverterBool.read(from: &buf), 
-                hasSpecular: FfiConverterBool.read(from: &buf), 
-                hasSpecularTexture: FfiConverterBool.read(from: &buf), 
-                hasSpecularColorTexture: FfiConverterBool.read(from: &buf), 
-                specularTextureUv: FfiConverterUInt8.read(from: &buf), 
-                specularColorTextureUv: FfiConverterUInt8.read(from: &buf), 
-                hasRetroreflection: FfiConverterBool.read(from: &buf), 
-                hasRetroreflectionTexture: FfiConverterBool.read(from: &buf), 
-                retroreflectionUv: FfiConverterUInt8.read(from: &buf), 
-                hasIridescenceTexture: FfiConverterBool.read(from: &buf), 
-                iridescenceUv: FfiConverterUInt8.read(from: &buf), 
-                hasIridescenceThicknessTexture: FfiConverterBool.read(from: &buf), 
-                iridescenceThicknessUv: FfiConverterUInt8.read(from: &buf), 
-                hasIridescence: FfiConverterBool.read(from: &buf), 
-                anisotropyUv: FfiConverterUInt8.read(from: &buf), 
-                hasAnisotropyTexture: FfiConverterBool.read(from: &buf), 
-                diffuseTransmissionUv: FfiConverterUInt8.read(from: &buf), 
-                hasAnisotropy: FfiConverterBool.read(from: &buf), 
-                diffuseTransmissionColorUv: FfiConverterUInt8.read(from: &buf), 
-                hasDiffuseTransmissionTexture: FfiConverterBool.read(from: &buf), 
-                hasDiffuseTransmissionColorTexture: FfiConverterBool.read(from: &buf), 
-                hasDiffuseTransmission: FfiConverterBool.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideMaterialKey, into buf: inout [UInt8]) {
-        FfiConverterBool.write(value.doubleSided, into: &buf)
-        FfiConverterBool.write(value.unlit, into: &buf)
-        FfiConverterBool.write(value.hasVertexColors, into: &buf)
-        FfiConverterBool.write(value.hasBaseColorTexture, into: &buf)
-        FfiConverterBool.write(value.hasNormalTexture, into: &buf)
-        FfiConverterBool.write(value.hasOcclusionTexture, into: &buf)
-        FfiConverterBool.write(value.hasEmissiveTexture, into: &buf)
-        FfiConverterBool.write(value.useSpecularGlossiness, into: &buf)
-        FfiConverterString.write(value.alphaMode, into: &buf)
-        FfiConverterBool.write(value.enableDiagnostics, into: &buf)
-        FfiConverterBool.write(value.hasMetallicRoughnessTexture, into: &buf)
-        FfiConverterUInt8.write(value.metallicRoughnessUv, into: &buf)
-        FfiConverterUInt8.write(value.baseColorUv, into: &buf)
-        FfiConverterBool.write(value.hasClearCoatTexture, into: &buf)
-        FfiConverterUInt8.write(value.clearCoatUv, into: &buf)
-        FfiConverterBool.write(value.hasClearCoatRoughnessTexture, into: &buf)
-        FfiConverterUInt8.write(value.clearCoatRoughnessUv, into: &buf)
-        FfiConverterBool.write(value.hasClearCoatNormalTexture, into: &buf)
-        FfiConverterUInt8.write(value.clearCoatNormalUv, into: &buf)
-        FfiConverterBool.write(value.hasClearCoat, into: &buf)
-        FfiConverterBool.write(value.hasTransmission, into: &buf)
-        FfiConverterBool.write(value.hasTextureTransforms, into: &buf)
-        FfiConverterUInt8.write(value.emissiveUv, into: &buf)
-        FfiConverterUInt8.write(value.aoUv, into: &buf)
-        FfiConverterUInt8.write(value.normalUv, into: &buf)
-        FfiConverterBool.write(value.hasTransmissionTexture, into: &buf)
-        FfiConverterUInt8.write(value.transmissionUv, into: &buf)
-        FfiConverterBool.write(value.hasSheenColorTexture, into: &buf)
-        FfiConverterUInt8.write(value.sheenColorUv, into: &buf)
-        FfiConverterBool.write(value.hasSheenRoughnessTexture, into: &buf)
-        FfiConverterUInt8.write(value.sheenRoughnessUv, into: &buf)
-        FfiConverterBool.write(value.hasVolumeThicknessTexture, into: &buf)
-        FfiConverterUInt8.write(value.volumeThicknessUv, into: &buf)
-        FfiConverterBool.write(value.hasSheen, into: &buf)
-        FfiConverterBool.write(value.hasIor, into: &buf)
-        FfiConverterBool.write(value.hasVolume, into: &buf)
-        FfiConverterBool.write(value.hasDispersion, into: &buf)
-        FfiConverterBool.write(value.hasSpecular, into: &buf)
-        FfiConverterBool.write(value.hasSpecularTexture, into: &buf)
-        FfiConverterBool.write(value.hasSpecularColorTexture, into: &buf)
-        FfiConverterUInt8.write(value.specularTextureUv, into: &buf)
-        FfiConverterUInt8.write(value.specularColorTextureUv, into: &buf)
-        FfiConverterBool.write(value.hasRetroreflection, into: &buf)
-        FfiConverterBool.write(value.hasRetroreflectionTexture, into: &buf)
-        FfiConverterUInt8.write(value.retroreflectionUv, into: &buf)
-        FfiConverterBool.write(value.hasIridescenceTexture, into: &buf)
-        FfiConverterUInt8.write(value.iridescenceUv, into: &buf)
-        FfiConverterBool.write(value.hasIridescenceThicknessTexture, into: &buf)
-        FfiConverterUInt8.write(value.iridescenceThicknessUv, into: &buf)
-        FfiConverterBool.write(value.hasIridescence, into: &buf)
-        FfiConverterUInt8.write(value.anisotropyUv, into: &buf)
-        FfiConverterBool.write(value.hasAnisotropyTexture, into: &buf)
-        FfiConverterUInt8.write(value.diffuseTransmissionUv, into: &buf)
-        FfiConverterBool.write(value.hasAnisotropy, into: &buf)
-        FfiConverterUInt8.write(value.diffuseTransmissionColorUv, into: &buf)
-        FfiConverterBool.write(value.hasDiffuseTransmissionTexture, into: &buf)
-        FfiConverterBool.write(value.hasDiffuseTransmissionColorTexture, into: &buf)
-        FfiConverterBool.write(value.hasDiffuseTransmission, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideMaterialKey_lift(_ buf: RustBuffer) throws -> TrideMaterialKey {
-    return try FfiConverterTypeTrideMaterialKey.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideMaterialKey_lower(_ value: TrideMaterialKey) -> RustBuffer {
-    return FfiConverterTypeTrideMaterialKey.lower(value)
 }
 
 
@@ -7897,249 +5924,6 @@ public func FfiConverterTypeTrideModuleBindingDescriptor_lower(_ value: TrideMod
 
 
 /**
- * Placement of one datablock-bound symbol (the instance buffer seam).
- */
-public struct TrideModuleFrame {
-    public var symbol: String
-    public var position: [Float]
-    public var heading: [Float]
-    public var left: [Float]
-    public var up: [Float]
-    /**
-     * Unit quaternion `[x, y, z, w]` — module basis for `tangent`, identity for `world`.
-     */
-    public var rotation: [Float]
-    /**
-     * Uniform scale relative to the base segment width (`1` = authored size).
-     */
-    public var scale: Float
-    public var birth: UInt32
-    /**
-     * Per-axis factor on top of `scale` along the module's own `X`, `Y`, `Z` (`K(sx, sy, sz)`),
-     * `[1, 1, 1]` otherwise; a TRS built from the frame scales by `scale × stretch`. Every frame
-     * from the core carries 3; empty only in a frame a host builds itself. Additive
-     * (R-FFIStability).
-     */
-    public var stretch: [Float]
-    /**
-     * Where the attachment point sits on the plant as a pulse sees it. Every frame from the core
-     * carries it; `None` only in a frame a host builds itself. Additive (R-FFIStability).
-     */
-    public var flow: TrideFlowPoint?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(symbol: String, position: [Float], heading: [Float], left: [Float], up: [Float], 
-        /**
-         * Unit quaternion `[x, y, z, w]` — module basis for `tangent`, identity for `world`.
-         */rotation: [Float], 
-        /**
-         * Uniform scale relative to the base segment width (`1` = authored size).
-         */scale: Float, birth: UInt32, 
-        /**
-         * Per-axis factor on top of `scale` along the module's own `X`, `Y`, `Z` (`K(sx, sy, sz)`),
-         * `[1, 1, 1]` otherwise; a TRS built from the frame scales by `scale × stretch`. Every frame
-         * from the core carries 3; empty only in a frame a host builds itself. Additive
-         * (R-FFIStability).
-         */stretch: [Float] = [], 
-        /**
-         * Where the attachment point sits on the plant as a pulse sees it. Every frame from the core
-         * carries it; `None` only in a frame a host builds itself. Additive (R-FFIStability).
-         */flow: TrideFlowPoint? = nil) {
-        self.symbol = symbol
-        self.position = position
-        self.heading = heading
-        self.left = left
-        self.up = up
-        self.rotation = rotation
-        self.scale = scale
-        self.birth = birth
-        self.stretch = stretch
-        self.flow = flow
-    }
-}
-
-
-
-extension TrideModuleFrame: Equatable, Hashable {
-    public static func ==(lhs: TrideModuleFrame, rhs: TrideModuleFrame) -> Bool {
-        if lhs.symbol != rhs.symbol {
-            return false
-        }
-        if lhs.position != rhs.position {
-            return false
-        }
-        if lhs.heading != rhs.heading {
-            return false
-        }
-        if lhs.left != rhs.left {
-            return false
-        }
-        if lhs.up != rhs.up {
-            return false
-        }
-        if lhs.rotation != rhs.rotation {
-            return false
-        }
-        if lhs.scale != rhs.scale {
-            return false
-        }
-        if lhs.birth != rhs.birth {
-            return false
-        }
-        if lhs.stretch != rhs.stretch {
-            return false
-        }
-        if lhs.flow != rhs.flow {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(symbol)
-        hasher.combine(position)
-        hasher.combine(heading)
-        hasher.combine(left)
-        hasher.combine(up)
-        hasher.combine(rotation)
-        hasher.combine(scale)
-        hasher.combine(birth)
-        hasher.combine(stretch)
-        hasher.combine(flow)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideModuleFrame: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideModuleFrame {
-        return
-            try TrideModuleFrame(
-                symbol: FfiConverterString.read(from: &buf), 
-                position: FfiConverterSequenceFloat.read(from: &buf), 
-                heading: FfiConverterSequenceFloat.read(from: &buf), 
-                left: FfiConverterSequenceFloat.read(from: &buf), 
-                up: FfiConverterSequenceFloat.read(from: &buf), 
-                rotation: FfiConverterSequenceFloat.read(from: &buf), 
-                scale: FfiConverterFloat.read(from: &buf), 
-                birth: FfiConverterUInt32.read(from: &buf), 
-                stretch: FfiConverterSequenceFloat.read(from: &buf), 
-                flow: FfiConverterOptionTypeTrideFlowPoint.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideModuleFrame, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.symbol, into: &buf)
-        FfiConverterSequenceFloat.write(value.position, into: &buf)
-        FfiConverterSequenceFloat.write(value.heading, into: &buf)
-        FfiConverterSequenceFloat.write(value.left, into: &buf)
-        FfiConverterSequenceFloat.write(value.up, into: &buf)
-        FfiConverterSequenceFloat.write(value.rotation, into: &buf)
-        FfiConverterFloat.write(value.scale, into: &buf)
-        FfiConverterUInt32.write(value.birth, into: &buf)
-        FfiConverterSequenceFloat.write(value.stretch, into: &buf)
-        FfiConverterOptionTypeTrideFlowPoint.write(value.flow, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideModuleFrame_lift(_ buf: RustBuffer) throws -> TrideModuleFrame {
-    return try FfiConverterTypeTrideModuleFrame.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideModuleFrame_lower(_ value: TrideModuleFrame) -> RustBuffer {
-    return FfiConverterTypeTrideModuleFrame.lower(value)
-}
-
-
-/**
- * One morph target's deltas: little-endian `f32` `xyz` per vertex (tangents move no `w`); a
- * stream no target of the datablock moves is empty.
- */
-public struct TrideMorphTarget {
-    public var positions: Data
-    public var normals: Data
-    public var tangents: Data
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(positions: Data, normals: Data, tangents: Data) {
-        self.positions = positions
-        self.normals = normals
-        self.tangents = tangents
-    }
-}
-
-
-
-extension TrideMorphTarget: Equatable, Hashable {
-    public static func ==(lhs: TrideMorphTarget, rhs: TrideMorphTarget) -> Bool {
-        if lhs.positions != rhs.positions {
-            return false
-        }
-        if lhs.normals != rhs.normals {
-            return false
-        }
-        if lhs.tangents != rhs.tangents {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(positions)
-        hasher.combine(normals)
-        hasher.combine(tangents)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideMorphTarget: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideMorphTarget {
-        return
-            try TrideMorphTarget(
-                positions: FfiConverterData.read(from: &buf), 
-                normals: FfiConverterData.read(from: &buf), 
-                tangents: FfiConverterData.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideMorphTarget, into buf: inout [UInt8]) {
-        FfiConverterData.write(value.positions, into: &buf)
-        FfiConverterData.write(value.normals, into: &buf)
-        FfiConverterData.write(value.tangents, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideMorphTarget_lift(_ buf: RustBuffer) throws -> TrideMorphTarget {
-    return try FfiConverterTypeTrideMorphTarget.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideMorphTarget_lower(_ value: TrideMorphTarget) -> RustBuffer {
-    return FfiConverterTypeTrideMorphTarget.lower(value)
-}
-
-
-/**
  * MSAA options.
  */
 public struct TrideMsaaOptions {
@@ -8209,90 +5993,8 @@ public func FfiConverterTypeTrideMsaaOptions_lower(_ value: TrideMsaaOptions) ->
 
 
 /**
- * Single property mutation surfaced by [`TickResult`].
- */
-public struct TrideMutation {
-    /**
-     * JSON Pointer (RFC 6901) into the glTF document.
-     */
-    public var pointer: String
-    /**
-     * Typed payload: the value as it is, with no JSON to parse.
-     */
-    public var typedValue: TrideTypedValue
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(
-        /**
-         * JSON Pointer (RFC 6901) into the glTF document.
-         */pointer: String, 
-        /**
-         * Typed payload: the value as it is, with no JSON to parse.
-         */typedValue: TrideTypedValue) {
-        self.pointer = pointer
-        self.typedValue = typedValue
-    }
-}
-
-
-
-extension TrideMutation: Equatable, Hashable {
-    public static func ==(lhs: TrideMutation, rhs: TrideMutation) -> Bool {
-        if lhs.pointer != rhs.pointer {
-            return false
-        }
-        if lhs.typedValue != rhs.typedValue {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(pointer)
-        hasher.combine(typedValue)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideMutation: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideMutation {
-        return
-            try TrideMutation(
-                pointer: FfiConverterString.read(from: &buf), 
-                typedValue: FfiConverterTypeTrideTypedValue.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideMutation, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.pointer, into: &buf)
-        FfiConverterTypeTrideTypedValue.write(value.typedValue, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideMutation_lift(_ buf: RustBuffer) throws -> TrideMutation {
-    return try FfiConverterTypeTrideMutation.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideMutation_lower(_ value: TrideMutation) -> RustBuffer {
-    return FfiConverterTypeTrideMutation.lower(value)
-}
-
-
-/**
  * A node drawn from a parametric datablock, returned by
- * [`TrideScene::list_parametric_nodes`]: the host draws the datablock's geometry
- * ([`TrideScene::datablock_mesh`]) under the node's entity, as it draws a generator trunk.
+ * [`TrideScene::list_parametric_nodes`].
  */
 public struct TrideParametricNode {
     /**
@@ -8495,8 +6197,8 @@ public func FfiConverterTypeTridePixelationGrid_lower(_ value: TridePixelationGr
 
 /**
  * Pixelation of the finished frame: blocks of `size` points, each the exact mean of its pixels,
- * drawn by the host's own pass over every other effect; animated by
- * `/render_settings/pixelation/{enabled,size}` mutations. The blocks fall where
+ * drawn by the host's own pass over every other effect; animated under
+ * `/render_settings/pixelation/{enabled,size}`. The blocks fall where
  * [`pixelation_grid`] says.
  */
 public struct TridePixelationOptions {
@@ -8740,120 +6442,6 @@ public func FfiConverterTypeTridePulseLook_lower(_ value: TridePulseLook) -> Rus
 
 
 /**
- * Pulses travelling along a generated trunk: the whole shader state of the flow
- * material. Pull after a `/generators/{id}/flow` mutation.
- */
-public struct TridePulseTable {
-    /**
-     * Little-endian `f32`, 8 per live pulse, oldest first: `head, route, 0, 1, r, g, b, 0`.
-     */
-    public var rows: Data
-    public var count: UInt32
-    /**
-     * Rows to allocate the host table for (`pulse.capacity`).
-     */
-    public var capacity: UInt32
-    public var length: Float
-    public var tail: Float
-    public var spread: Float
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(
-        /**
-         * Little-endian `f32`, 8 per live pulse, oldest first: `head, route, 0, 1, r, g, b, 0`.
-         */rows: Data, count: UInt32, 
-        /**
-         * Rows to allocate the host table for (`pulse.capacity`).
-         */capacity: UInt32, length: Float, tail: Float, spread: Float) {
-        self.rows = rows
-        self.count = count
-        self.capacity = capacity
-        self.length = length
-        self.tail = tail
-        self.spread = spread
-    }
-}
-
-
-
-extension TridePulseTable: Equatable, Hashable {
-    public static func ==(lhs: TridePulseTable, rhs: TridePulseTable) -> Bool {
-        if lhs.rows != rhs.rows {
-            return false
-        }
-        if lhs.count != rhs.count {
-            return false
-        }
-        if lhs.capacity != rhs.capacity {
-            return false
-        }
-        if lhs.length != rhs.length {
-            return false
-        }
-        if lhs.tail != rhs.tail {
-            return false
-        }
-        if lhs.spread != rhs.spread {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(rows)
-        hasher.combine(count)
-        hasher.combine(capacity)
-        hasher.combine(length)
-        hasher.combine(tail)
-        hasher.combine(spread)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTridePulseTable: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TridePulseTable {
-        return
-            try TridePulseTable(
-                rows: FfiConverterData.read(from: &buf), 
-                count: FfiConverterUInt32.read(from: &buf), 
-                capacity: FfiConverterUInt32.read(from: &buf), 
-                length: FfiConverterFloat.read(from: &buf), 
-                tail: FfiConverterFloat.read(from: &buf), 
-                spread: FfiConverterFloat.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TridePulseTable, into buf: inout [UInt8]) {
-        FfiConverterData.write(value.rows, into: &buf)
-        FfiConverterUInt32.write(value.count, into: &buf)
-        FfiConverterUInt32.write(value.capacity, into: &buf)
-        FfiConverterFloat.write(value.length, into: &buf)
-        FfiConverterFloat.write(value.tail, into: &buf)
-        FfiConverterFloat.write(value.spread, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTridePulseTable_lift(_ buf: RustBuffer) throws -> TridePulseTable {
-    return try FfiConverterTypeTridePulseTable.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTridePulseTable_lower(_ value: TridePulseTable) -> RustBuffer {
-    return FfiConverterTypeTridePulseTable.lower(value)
-}
-
-
-/**
  * One camera of [`TrideSceneRecord`]: the lens as drawn (`aspect_ratio` `None` = the view's) and
  * its focus row. Its place is the node row naming it ([`TrideRecordNode::camera`]).
  */
@@ -9091,17 +6679,41 @@ public func FfiConverterTypeTrideRecordGraph_lower(_ value: TrideRecordGraph) ->
 
 
 /**
- * One picture of the archive.
+ * One picture of the archive, with what the core read of it.
  */
 public struct TrideRecordImage {
     public var uri: String
     public var mimeType: String?
+    /**
+     * Its PNG or JPEG header's size in pixels; 0 = not read (another format, a broken header,
+     * absent from the scene file).
+     */
+    public var width: UInt32
+    public var height: UInt32
+    /**
+     * Why no host draws it, in the core's words (larger than 4096 px a side, no size read,
+     * absent): the host does not decode it, binds the slot's neutral and prints these words once.
+     * `None` = drawn.
+     */
+    public var refused: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(uri: String, mimeType: String?) {
+    public init(uri: String, mimeType: String?, 
+        /**
+         * Its PNG or JPEG header's size in pixels; 0 = not read (another format, a broken header,
+         * absent from the scene file).
+         */width: UInt32 = UInt32(0), height: UInt32 = UInt32(0), 
+        /**
+         * Why no host draws it, in the core's words (larger than 4096 px a side, no size read,
+         * absent): the host does not decode it, binds the slot's neutral and prints these words once.
+         * `None` = drawn.
+         */refused: String? = nil) {
         self.uri = uri
         self.mimeType = mimeType
+        self.width = width
+        self.height = height
+        self.refused = refused
     }
 }
 
@@ -9115,12 +6727,24 @@ extension TrideRecordImage: Equatable, Hashable {
         if lhs.mimeType != rhs.mimeType {
             return false
         }
+        if lhs.width != rhs.width {
+            return false
+        }
+        if lhs.height != rhs.height {
+            return false
+        }
+        if lhs.refused != rhs.refused {
+            return false
+        }
         return true
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(uri)
         hasher.combine(mimeType)
+        hasher.combine(width)
+        hasher.combine(height)
+        hasher.combine(refused)
     }
 }
 
@@ -9133,13 +6757,19 @@ public struct FfiConverterTypeTrideRecordImage: FfiConverterRustBuffer {
         return
             try TrideRecordImage(
                 uri: FfiConverterString.read(from: &buf), 
-                mimeType: FfiConverterOptionString.read(from: &buf)
+                mimeType: FfiConverterOptionString.read(from: &buf), 
+                width: FfiConverterUInt32.read(from: &buf), 
+                height: FfiConverterUInt32.read(from: &buf), 
+                refused: FfiConverterOptionString.read(from: &buf)
         )
     }
 
     public static func write(_ value: TrideRecordImage, into buf: inout [UInt8]) {
         FfiConverterString.write(value.uri, into: &buf)
         FfiConverterOptionString.write(value.mimeType, into: &buf)
+        FfiConverterUInt32.write(value.width, into: &buf)
+        FfiConverterUInt32.write(value.height, into: &buf)
+        FfiConverterOptionString.write(value.refused, into: &buf)
     }
 }
 
@@ -9295,6 +6925,11 @@ public struct TrideRecordMap {
      * The picture is sRGB-encoded, else linear.
      */
     public var srgb: Bool
+    /**
+     * The texel bound while the picture is absent or undecodable: `white`, `normal` or `black`
+     * (the core's per-slot rule, `MapNeutral`).
+     */
+    public var neutral: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -9308,10 +6943,15 @@ public struct TrideRecordMap {
          */texture: TrideTextureRef, 
         /**
          * The picture is sRGB-encoded, else linear.
-         */srgb: Bool) {
+         */srgb: Bool, 
+        /**
+         * The texel bound while the picture is absent or undecodable: `white`, `normal` or `black`
+         * (the core's per-slot rule, `MapNeutral`).
+         */neutral: String = "white") {
         self.slot = slot
         self.texture = texture
         self.srgb = srgb
+        self.neutral = neutral
     }
 }
 
@@ -9328,6 +6968,9 @@ extension TrideRecordMap: Equatable, Hashable {
         if lhs.srgb != rhs.srgb {
             return false
         }
+        if lhs.neutral != rhs.neutral {
+            return false
+        }
         return true
     }
 
@@ -9335,6 +6978,7 @@ extension TrideRecordMap: Equatable, Hashable {
         hasher.combine(slot)
         hasher.combine(texture)
         hasher.combine(srgb)
+        hasher.combine(neutral)
     }
 }
 
@@ -9348,7 +6992,8 @@ public struct FfiConverterTypeTrideRecordMap: FfiConverterRustBuffer {
             try TrideRecordMap(
                 slot: FfiConverterString.read(from: &buf), 
                 texture: FfiConverterTypeTrideTextureRef.read(from: &buf), 
-                srgb: FfiConverterBool.read(from: &buf)
+                srgb: FfiConverterBool.read(from: &buf), 
+                neutral: FfiConverterString.read(from: &buf)
         )
     }
 
@@ -9356,6 +7001,7 @@ public struct FfiConverterTypeTrideRecordMap: FfiConverterRustBuffer {
         FfiConverterString.write(value.slot, into: &buf)
         FfiConverterTypeTrideTextureRef.write(value.texture, into: &buf)
         FfiConverterBool.write(value.srgb, into: &buf)
+        FfiConverterString.write(value.neutral, into: &buf)
     }
 }
 
@@ -9528,12 +7174,11 @@ public struct TrideRecordNode {
     public var rotation: [Double]
     public var scale: [Double]
     /**
-     * Visibility to the renderer: its own flag and every ancestor's. Per tick:
-     * `/node/{uid}/drawVisible` after [`TrideScene::set_draw_visibility`].
+     * Visibility to the renderer at rest: its own flag and every ancestor's.
      */
     public var visible: Bool
     /**
-     * The datablock it draws (uid, for [`TrideScene::datablock_mesh`]).
+     * The datablock it draws (uid).
      */
     public var datablock: String?
     /**
@@ -9573,11 +7218,10 @@ public struct TrideRecordNode {
          * Rest pose: `[x, y, z]`, quaternion `[x, y, z, w]`, `[sx, sy, sz]`.
          */translation: [Double], rotation: [Double], scale: [Double], 
         /**
-         * Visibility to the renderer: its own flag and every ancestor's. Per tick:
-         * `/node/{uid}/drawVisible` after [`TrideScene::set_draw_visibility`].
+         * Visibility to the renderer at rest: its own flag and every ancestor's.
          */visible: Bool, 
         /**
-         * The datablock it draws (uid, for [`TrideScene::datablock_mesh`]).
+         * The datablock it draws (uid).
          */datablock: String?, 
         /**
          * Its skin, by position in [`TrideSceneRecord::skins`].
@@ -10327,9 +7971,8 @@ public func FfiConverterTypeTrideRenderSettings_lower(_ value: TrideRenderSettin
 
 
 /**
- * The scene record: what a host builds its scene from, one call at
- * load ([`TrideScene::scene_record`]); meshes stay one call per datablock
- * ([`TrideScene::datablock_mesh`]). The scene as loaded, whenever asked. Rows are
+ * The scene record: what the scene is made of ([`TrideScene::scene_record`]), as loaded, whenever
+ * asked; meshes go to the executor alone. Rows are
  * `manifest.nodes` positions — the address everywhere in the record.
  */
 public struct TrideSceneRecord {
@@ -10519,314 +8162,6 @@ public func FfiConverterTypeTrideScreenPlace_lift(_ buf: RustBuffer) throws -> T
 #endif
 public func FfiConverterTypeTrideScreenPlace_lower(_ value: TrideScreenPlace) -> RustBuffer {
     return FfiConverterTypeTrideScreenPlace.lower(value)
-}
-
-
-/**
- * One part of a skin cut over 256 joints: an index range with its palette.
- */
-public struct TrideSkinPart {
-    /**
-     * The part's number across the datablock: [`TrideBonePalette::part`].
-     */
-    public var part: UInt32
-    /**
-     * The draw group the range lies in (0 for a mesh of one group).
-     */
-    public var group: UInt32
-    public var indexStart: UInt32
-    public var indexCount: UInt32
-    /**
-     * The palette: positions in `skin.joints`, ascending, at most 256.
-     */
-    public var joints: [UInt32]
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(
-        /**
-         * The part's number across the datablock: [`TrideBonePalette::part`].
-         */part: UInt32, 
-        /**
-         * The draw group the range lies in (0 for a mesh of one group).
-         */group: UInt32, indexStart: UInt32, indexCount: UInt32, 
-        /**
-         * The palette: positions in `skin.joints`, ascending, at most 256.
-         */joints: [UInt32]) {
-        self.part = part
-        self.group = group
-        self.indexStart = indexStart
-        self.indexCount = indexCount
-        self.joints = joints
-    }
-}
-
-
-
-extension TrideSkinPart: Equatable, Hashable {
-    public static func ==(lhs: TrideSkinPart, rhs: TrideSkinPart) -> Bool {
-        if lhs.part != rhs.part {
-            return false
-        }
-        if lhs.group != rhs.group {
-            return false
-        }
-        if lhs.indexStart != rhs.indexStart {
-            return false
-        }
-        if lhs.indexCount != rhs.indexCount {
-            return false
-        }
-        if lhs.joints != rhs.joints {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(part)
-        hasher.combine(group)
-        hasher.combine(indexStart)
-        hasher.combine(indexCount)
-        hasher.combine(joints)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideSkinPart: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideSkinPart {
-        return
-            try TrideSkinPart(
-                part: FfiConverterUInt32.read(from: &buf), 
-                group: FfiConverterUInt32.read(from: &buf), 
-                indexStart: FfiConverterUInt32.read(from: &buf), 
-                indexCount: FfiConverterUInt32.read(from: &buf), 
-                joints: FfiConverterSequenceUInt32.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideSkinPart, into buf: inout [UInt8]) {
-        FfiConverterUInt32.write(value.part, into: &buf)
-        FfiConverterUInt32.write(value.group, into: &buf)
-        FfiConverterUInt32.write(value.indexStart, into: &buf)
-        FfiConverterUInt32.write(value.indexCount, into: &buf)
-        FfiConverterSequenceUInt32.write(value.joints, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideSkinPart_lift(_ buf: RustBuffer) throws -> TrideSkinPart {
-    return try FfiConverterTypeTrideSkinPart.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideSkinPart_lower(_ value: TrideSkinPart) -> RustBuffer {
-    return FfiConverterTypeTrideSkinPart.lower(value)
-}
-
-
-/**
- * The one map a shown stack draws.
- */
-public struct TrideSkyMap {
-    public var source: TrideEnvironmentSourceRef
-    /**
-     * Texel multiplier: intensity / 38 400.
-     */
-    public var scale: Double
-    /**
-     * How much of what is below it the map covers.
-     */
-    public var alpha: Double
-    /**
-     * Column-major 3×3, the map's rotation in the light's world.
-     */
-    public var rotation: [Double]
-    /**
-     * The environment entry whose map this is (the top shown map), its slug. Every map from the
-     * core carries it; empty only in a map a host builds itself. Additive (R-FFIStability).
-     */
-    public var id: String
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(source: TrideEnvironmentSourceRef, 
-        /**
-         * Texel multiplier: intensity / 38 400.
-         */scale: Double, 
-        /**
-         * How much of what is below it the map covers.
-         */alpha: Double, 
-        /**
-         * Column-major 3×3, the map's rotation in the light's world.
-         */rotation: [Double], 
-        /**
-         * The environment entry whose map this is (the top shown map), its slug. Every map from the
-         * core carries it; empty only in a map a host builds itself. Additive (R-FFIStability).
-         */id: String = "") {
-        self.source = source
-        self.scale = scale
-        self.alpha = alpha
-        self.rotation = rotation
-        self.id = id
-    }
-}
-
-
-
-extension TrideSkyMap: Equatable, Hashable {
-    public static func ==(lhs: TrideSkyMap, rhs: TrideSkyMap) -> Bool {
-        if lhs.source != rhs.source {
-            return false
-        }
-        if lhs.scale != rhs.scale {
-            return false
-        }
-        if lhs.alpha != rhs.alpha {
-            return false
-        }
-        if lhs.rotation != rhs.rotation {
-            return false
-        }
-        if lhs.id != rhs.id {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(source)
-        hasher.combine(scale)
-        hasher.combine(alpha)
-        hasher.combine(rotation)
-        hasher.combine(id)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideSkyMap: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideSkyMap {
-        return
-            try TrideSkyMap(
-                source: FfiConverterTypeTrideEnvironmentSourceRef.read(from: &buf), 
-                scale: FfiConverterDouble.read(from: &buf), 
-                alpha: FfiConverterDouble.read(from: &buf), 
-                rotation: FfiConverterSequenceDouble.read(from: &buf), 
-                id: FfiConverterString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideSkyMap, into buf: inout [UInt8]) {
-        FfiConverterTypeTrideEnvironmentSourceRef.write(value.source, into: &buf)
-        FfiConverterDouble.write(value.scale, into: &buf)
-        FfiConverterDouble.write(value.alpha, into: &buf)
-        FfiConverterSequenceDouble.write(value.rotation, into: &buf)
-        FfiConverterString.write(value.id, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideSkyMap_lift(_ buf: RustBuffer) throws -> TrideSkyMap {
-    return try FfiConverterTypeTrideSkyMap.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideSkyMap_lower(_ value: TrideSkyMap) -> RustBuffer {
-    return FfiConverterTypeTrideSkyMap.lower(value)
-}
-
-
-/**
- * A shown stack: `over + (1 − over.a) × (alpha × (map × scale, 1) + (1 − alpha) × under)`,
- * premultiplied RGBA (length 4 each).
- */
-public struct TrideSkyStack {
-    public var map: TrideSkyMap?
-    public var over: [Double]
-    public var under: [Double]
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(map: TrideSkyMap?, over: [Double], under: [Double]) {
-        self.map = map
-        self.over = over
-        self.under = under
-    }
-}
-
-
-
-extension TrideSkyStack: Equatable, Hashable {
-    public static func ==(lhs: TrideSkyStack, rhs: TrideSkyStack) -> Bool {
-        if lhs.map != rhs.map {
-            return false
-        }
-        if lhs.over != rhs.over {
-            return false
-        }
-        if lhs.under != rhs.under {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(map)
-        hasher.combine(over)
-        hasher.combine(under)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideSkyStack: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideSkyStack {
-        return
-            try TrideSkyStack(
-                map: FfiConverterOptionTypeTrideSkyMap.read(from: &buf), 
-                over: FfiConverterSequenceDouble.read(from: &buf), 
-                under: FfiConverterSequenceDouble.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideSkyStack, into buf: inout [UInt8]) {
-        FfiConverterOptionTypeTrideSkyMap.write(value.map, into: &buf)
-        FfiConverterSequenceDouble.write(value.over, into: &buf)
-        FfiConverterSequenceDouble.write(value.under, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideSkyStack_lift(_ buf: RustBuffer) throws -> TrideSkyStack {
-    return try FfiConverterTypeTrideSkyStack.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideSkyStack_lower(_ value: TrideSkyStack) -> RustBuffer {
-    return FfiConverterTypeTrideSkyStack.lower(value)
 }
 
 
@@ -11225,217 +8560,6 @@ public func FfiConverterTypeTrideStateChange_lower(_ value: TrideStateChange) ->
 
 
 /**
- * One vertex stream as the file stores it, for Filament's `VertexBuffer` as gltfio sets it:
- * `AttributeType` of `component` × `components`, `normalized`, `byteStride` = `stride`.
- */
-public struct TrideStoredStream {
-    /**
-     * `"i8"`, `"u8"`, `"i16"` or `"u16"` (Filament `BYTE…`, `UBYTE…`, `SHORT…`, `USHORT…`).
-     */
-    public var component: String
-    public var normalized: Bool
-    /**
-     * Components per vertex (2, 3 or 4).
-     */
-    public var components: UInt8
-    /**
-     * Bytes per vertex: the components padded to a multiple of 4.
-     */
-    public var stride: UInt32
-    /**
-     * Little-endian rows, one per vertex.
-     */
-    public var bytes: Data
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(
-        /**
-         * `"i8"`, `"u8"`, `"i16"` or `"u16"` (Filament `BYTE…`, `UBYTE…`, `SHORT…`, `USHORT…`).
-         */component: String, normalized: Bool, 
-        /**
-         * Components per vertex (2, 3 or 4).
-         */components: UInt8, 
-        /**
-         * Bytes per vertex: the components padded to a multiple of 4.
-         */stride: UInt32, 
-        /**
-         * Little-endian rows, one per vertex.
-         */bytes: Data) {
-        self.component = component
-        self.normalized = normalized
-        self.components = components
-        self.stride = stride
-        self.bytes = bytes
-    }
-}
-
-
-
-extension TrideStoredStream: Equatable, Hashable {
-    public static func ==(lhs: TrideStoredStream, rhs: TrideStoredStream) -> Bool {
-        if lhs.component != rhs.component {
-            return false
-        }
-        if lhs.normalized != rhs.normalized {
-            return false
-        }
-        if lhs.components != rhs.components {
-            return false
-        }
-        if lhs.stride != rhs.stride {
-            return false
-        }
-        if lhs.bytes != rhs.bytes {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(component)
-        hasher.combine(normalized)
-        hasher.combine(components)
-        hasher.combine(stride)
-        hasher.combine(bytes)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideStoredStream: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideStoredStream {
-        return
-            try TrideStoredStream(
-                component: FfiConverterString.read(from: &buf), 
-                normalized: FfiConverterBool.read(from: &buf), 
-                components: FfiConverterUInt8.read(from: &buf), 
-                stride: FfiConverterUInt32.read(from: &buf), 
-                bytes: FfiConverterData.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideStoredStream, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.component, into: &buf)
-        FfiConverterBool.write(value.normalized, into: &buf)
-        FfiConverterUInt8.write(value.components, into: &buf)
-        FfiConverterUInt32.write(value.stride, into: &buf)
-        FfiConverterData.write(value.bytes, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideStoredStream_lift(_ buf: RustBuffer) throws -> TrideStoredStream {
-    return try FfiConverterTypeTrideStoredStream.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideStoredStream_lower(_ value: TrideStoredStream) -> RustBuffer {
-    return FfiConverterTypeTrideStoredStream.lower(value)
-}
-
-
-/**
- * The stored forms of a mesh's GPU-widened streams; `None` = upload the `f32` stream.
- */
-public struct TrideStoredStreams {
-    public var positions: TrideStoredStream?
-    public var uvs: TrideStoredStream?
-    public var uvs1: TrideStoredStream?
-    public var colors: TrideStoredStream?
-    public var weights: TrideStoredStream?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(positions: TrideStoredStream?, uvs: TrideStoredStream?, uvs1: TrideStoredStream?, colors: TrideStoredStream?, weights: TrideStoredStream?) {
-        self.positions = positions
-        self.uvs = uvs
-        self.uvs1 = uvs1
-        self.colors = colors
-        self.weights = weights
-    }
-}
-
-
-
-extension TrideStoredStreams: Equatable, Hashable {
-    public static func ==(lhs: TrideStoredStreams, rhs: TrideStoredStreams) -> Bool {
-        if lhs.positions != rhs.positions {
-            return false
-        }
-        if lhs.uvs != rhs.uvs {
-            return false
-        }
-        if lhs.uvs1 != rhs.uvs1 {
-            return false
-        }
-        if lhs.colors != rhs.colors {
-            return false
-        }
-        if lhs.weights != rhs.weights {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(positions)
-        hasher.combine(uvs)
-        hasher.combine(uvs1)
-        hasher.combine(colors)
-        hasher.combine(weights)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideStoredStreams: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideStoredStreams {
-        return
-            try TrideStoredStreams(
-                positions: FfiConverterOptionTypeTrideStoredStream.read(from: &buf), 
-                uvs: FfiConverterOptionTypeTrideStoredStream.read(from: &buf), 
-                uvs1: FfiConverterOptionTypeTrideStoredStream.read(from: &buf), 
-                colors: FfiConverterOptionTypeTrideStoredStream.read(from: &buf), 
-                weights: FfiConverterOptionTypeTrideStoredStream.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideStoredStreams, into buf: inout [UInt8]) {
-        FfiConverterOptionTypeTrideStoredStream.write(value.positions, into: &buf)
-        FfiConverterOptionTypeTrideStoredStream.write(value.uvs, into: &buf)
-        FfiConverterOptionTypeTrideStoredStream.write(value.uvs1, into: &buf)
-        FfiConverterOptionTypeTrideStoredStream.write(value.colors, into: &buf)
-        FfiConverterOptionTypeTrideStoredStream.write(value.weights, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideStoredStreams_lift(_ buf: RustBuffer) throws -> TrideStoredStreams {
-    return try FfiConverterTypeTrideStoredStreams.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideStoredStreams_lower(_ value: TrideStoredStreams) -> RustBuffer {
-    return FfiConverterTypeTrideStoredStreams.lower(value)
-}
-
-
-/**
  * Handle for [`TrideScene::unsubscribe`] / subscription methods (opaque `u64` token).
  */
 public struct TrideSubscriptionId {
@@ -11712,8 +8836,8 @@ public struct TrideToneMappingOptions {
     public var luminanceScaling: Bool
     public var gamutMapping: Bool
     /**
-     * Colour saturation `0..=2`, 1 = as rendered; animated by
-     * `/render_settings/tone_mapping/saturation` mutations.
+     * Colour saturation `0..=2`, 1 = as rendered; animated under
+     * `/render_settings/tone_mapping/saturation`.
      */
     public var saturation: Float
 
@@ -11721,8 +8845,8 @@ public struct TrideToneMappingOptions {
     // declare one manually.
     public init(`operator`: TrideToneMapping, exposure: Float, luminanceScaling: Bool, gamutMapping: Bool, 
         /**
-         * Colour saturation `0..=2`, 1 = as rendered; animated by
-         * `/render_settings/tone_mapping/saturation` mutations.
+         * Colour saturation `0..=2`, 1 = as rendered; animated under
+         * `/render_settings/tone_mapping/saturation`.
          */saturation: Float) {
         self.`operator` = `operator`
         self.exposure = exposure
@@ -11801,106 +8925,6 @@ public func FfiConverterTypeTrideToneMappingOptions_lift(_ buf: RustBuffer) thro
 #endif
 public func FfiConverterTypeTrideToneMappingOptions_lower(_ value: TrideToneMappingOptions) -> RustBuffer {
     return FfiConverterTypeTrideToneMappingOptions.lower(value)
-}
-
-
-/**
- * The attributes a datablock mesh's draw group carries in the file: the host
- * frames the group as gltfio's `TangentsJob` frames its primitive — `SurfaceOrientation` over
- * the group's range with `normals` / `tangents` / `uvs` only where flagged (no normals: flat
- * ones where the material is lit, none where unlit).
- */
-public struct TrideVertexAttributes {
-    public var normals: Bool
-    /**
-     * `TEXCOORD_0`.
-     */
-    public var uv0: Bool
-    public var tangents: Bool
-    /**
-     * Any `COLOR_n`: the key's `has_vertex_colors`.
-     */
-    public var colors: Bool
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(normals: Bool, 
-        /**
-         * `TEXCOORD_0`.
-         */uv0: Bool, tangents: Bool, 
-        /**
-         * Any `COLOR_n`: the key's `has_vertex_colors`.
-         */colors: Bool) {
-        self.normals = normals
-        self.uv0 = uv0
-        self.tangents = tangents
-        self.colors = colors
-    }
-}
-
-
-
-extension TrideVertexAttributes: Equatable, Hashable {
-    public static func ==(lhs: TrideVertexAttributes, rhs: TrideVertexAttributes) -> Bool {
-        if lhs.normals != rhs.normals {
-            return false
-        }
-        if lhs.uv0 != rhs.uv0 {
-            return false
-        }
-        if lhs.tangents != rhs.tangents {
-            return false
-        }
-        if lhs.colors != rhs.colors {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(normals)
-        hasher.combine(uv0)
-        hasher.combine(tangents)
-        hasher.combine(colors)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideVertexAttributes: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideVertexAttributes {
-        return
-            try TrideVertexAttributes(
-                normals: FfiConverterBool.read(from: &buf), 
-                uv0: FfiConverterBool.read(from: &buf), 
-                tangents: FfiConverterBool.read(from: &buf), 
-                colors: FfiConverterBool.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: TrideVertexAttributes, into buf: inout [UInt8]) {
-        FfiConverterBool.write(value.normals, into: &buf)
-        FfiConverterBool.write(value.uv0, into: &buf)
-        FfiConverterBool.write(value.tangents, into: &buf)
-        FfiConverterBool.write(value.colors, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideVertexAttributes_lift(_ buf: RustBuffer) throws -> TrideVertexAttributes {
-    return try FfiConverterTypeTrideVertexAttributes.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideVertexAttributes_lower(_ value: TrideVertexAttributes) -> RustBuffer {
-    return FfiConverterTypeTrideVertexAttributes.lower(value)
 }
 
 
@@ -13935,171 +10959,6 @@ extension TrideToneMapping: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
- * Typed mutation payload — eliminates JSON encode/decode overhead per tick.
- *
- * Swift codegen produces a tagged enum:
- * ```swift
- * public enum TrideTypedValue {
- * case scalar(value: Double)
- * case vec3(x: Double, y: Double, z: Double)
- * case quat(x: Double, y: Double, z: Double, w: Double)
- * case color(r: Double, g: Double, b: Double, a: Double)
- * case boolValue(value: Bool)
- * case stringValue(value: String)
- * case json(raw: String)
- * }
- * ```
- */
-
-public enum TrideTypedValue {
-    
-    /**
-     * Floating-point scalar (single number property).
-     */
-    case scalar(value: Double
-    )
-    /**
-     * Three-component vector (translation, scale).
-     */
-    case vec3(x: Double, y: Double, z: Double
-    )
-    /**
-     * Unit quaternion `[x, y, z, w]` (canonical rotation).
-     */
-    case quat(x: Double, y: Double, z: Double, w: Double
-    )
-    /**
-     * RGBA color `[r, g, b, a]`.
-     */
-    case color(r: Double, g: Double, b: Double, a: Double
-    )
-    /**
-     * Boolean property.
-     */
-    case boolValue(value: Bool
-    )
-    /**
-     * String property.
-     */
-    case stringValue(value: String
-    )
-    /**
-     * Fallback: raw JSON for shapes not yet covered by typed variants.
-     */
-    case json(raw: String
-    )
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeTrideTypedValue: FfiConverterRustBuffer {
-    typealias SwiftType = TrideTypedValue
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrideTypedValue {
-        let variant: Int32 = try readInt(&buf)
-        switch variant {
-        
-        case 1: return .scalar(value: try FfiConverterDouble.read(from: &buf)
-        )
-        
-        case 2: return .vec3(x: try FfiConverterDouble.read(from: &buf), y: try FfiConverterDouble.read(from: &buf), z: try FfiConverterDouble.read(from: &buf)
-        )
-        
-        case 3: return .quat(x: try FfiConverterDouble.read(from: &buf), y: try FfiConverterDouble.read(from: &buf), z: try FfiConverterDouble.read(from: &buf), w: try FfiConverterDouble.read(from: &buf)
-        )
-        
-        case 4: return .color(r: try FfiConverterDouble.read(from: &buf), g: try FfiConverterDouble.read(from: &buf), b: try FfiConverterDouble.read(from: &buf), a: try FfiConverterDouble.read(from: &buf)
-        )
-        
-        case 5: return .boolValue(value: try FfiConverterBool.read(from: &buf)
-        )
-        
-        case 6: return .stringValue(value: try FfiConverterString.read(from: &buf)
-        )
-        
-        case 7: return .json(raw: try FfiConverterString.read(from: &buf)
-        )
-        
-        default: throw UniffiInternalError.unexpectedEnumCase
-        }
-    }
-
-    public static func write(_ value: TrideTypedValue, into buf: inout [UInt8]) {
-        switch value {
-        
-        
-        case let .scalar(value):
-            writeInt(&buf, Int32(1))
-            FfiConverterDouble.write(value, into: &buf)
-            
-        
-        case let .vec3(x,y,z):
-            writeInt(&buf, Int32(2))
-            FfiConverterDouble.write(x, into: &buf)
-            FfiConverterDouble.write(y, into: &buf)
-            FfiConverterDouble.write(z, into: &buf)
-            
-        
-        case let .quat(x,y,z,w):
-            writeInt(&buf, Int32(3))
-            FfiConverterDouble.write(x, into: &buf)
-            FfiConverterDouble.write(y, into: &buf)
-            FfiConverterDouble.write(z, into: &buf)
-            FfiConverterDouble.write(w, into: &buf)
-            
-        
-        case let .color(r,g,b,a):
-            writeInt(&buf, Int32(4))
-            FfiConverterDouble.write(r, into: &buf)
-            FfiConverterDouble.write(g, into: &buf)
-            FfiConverterDouble.write(b, into: &buf)
-            FfiConverterDouble.write(a, into: &buf)
-            
-        
-        case let .boolValue(value):
-            writeInt(&buf, Int32(5))
-            FfiConverterBool.write(value, into: &buf)
-            
-        
-        case let .stringValue(value):
-            writeInt(&buf, Int32(6))
-            FfiConverterString.write(value, into: &buf)
-            
-        
-        case let .json(raw):
-            writeInt(&buf, Int32(7))
-            FfiConverterString.write(raw, into: &buf)
-            
-        }
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideTypedValue_lift(_ buf: RustBuffer) throws -> TrideTypedValue {
-    return try FfiConverterTypeTrideTypedValue.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeTrideTypedValue_lower(_ value: TrideTypedValue) -> RustBuffer {
-    return FfiConverterTypeTrideTypedValue.lower(value)
-}
-
-
-
-extension TrideTypedValue: Equatable, Hashable {}
-
-
-
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
-/**
  * Typed value passed to [`TrideScene::set_binding`].
  *
  * Mirror of [`tride_runtime_api::BindingValue`]; its `Vector` travels as `Vec3`.
@@ -14698,54 +11557,6 @@ fileprivate struct FfiConverterOptionTypeTrideAdaptationDecision: FfiConverterRu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeTrideBounds: FfiConverterRustBuffer {
-    typealias SwiftType = TrideBounds?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeTrideBounds.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeTrideBounds.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeTrideDatablockMesh: FfiConverterRustBuffer {
-    typealias SwiftType = TrideDatablockMesh?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeTrideDatablockMesh.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeTrideDatablockMesh.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterOptionTypeTrideDynamicResolutionOverride: FfiConverterRustBuffer {
     typealias SwiftType = TrideDynamicResolutionOverride?
 
@@ -14786,102 +11597,6 @@ fileprivate struct FfiConverterOptionTypeTrideEnvironmentDescriptor: FfiConverte
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeTrideEnvironmentDescriptor.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeTrideEnvironmentFrame: FfiConverterRustBuffer {
-    typealias SwiftType = TrideEnvironmentFrame?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeTrideEnvironmentFrame.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeTrideEnvironmentFrame.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeTrideEnvironmentSourceRef: FfiConverterRustBuffer {
-    typealias SwiftType = TrideEnvironmentSourceRef?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeTrideEnvironmentSourceRef.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeTrideEnvironmentSourceRef.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeTrideFlowPoint: FfiConverterRustBuffer {
-    typealias SwiftType = TrideFlowPoint?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeTrideFlowPoint.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeTrideFlowPoint.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeTrideGeneratedGeometry: FfiConverterRustBuffer {
-    typealias SwiftType = TrideGeneratedGeometry?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeTrideGeneratedGeometry.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeTrideGeneratedGeometry.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -15010,30 +11725,6 @@ fileprivate struct FfiConverterOptionTypeTrideMaterialGraph: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeTrideMaterialKey: FfiConverterRustBuffer {
-    typealias SwiftType = TrideMaterialKey?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeTrideMaterialKey.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeTrideMaterialKey.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterOptionTypeTrideMaterialPackageInfo: FfiConverterRustBuffer {
     typealias SwiftType = TrideMaterialPackageInfo?
 
@@ -15098,30 +11789,6 @@ fileprivate struct FfiConverterOptionTypeTridePulseLook: FfiConverterRustBuffer 
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeTridePulseLook.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeTridePulseTable: FfiConverterRustBuffer {
-    typealias SwiftType = TridePulseTable?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeTridePulseTable.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeTridePulseTable.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -15226,78 +11893,6 @@ fileprivate struct FfiConverterOptionTypeTrideScreenPlace: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeTrideSkyMap: FfiConverterRustBuffer {
-    typealias SwiftType = TrideSkyMap?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeTrideSkyMap.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeTrideSkyMap.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeTrideStoredStream: FfiConverterRustBuffer {
-    typealias SwiftType = TrideStoredStream?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeTrideStoredStream.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeTrideStoredStream.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeTrideStoredStreams: FfiConverterRustBuffer {
-    typealias SwiftType = TrideStoredStreams?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeTrideStoredStreams.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeTrideStoredStreams.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterOptionTypeTrideTextureRef: FfiConverterRustBuffer {
     typealias SwiftType = TrideTextureRef?
 
@@ -15314,30 +11909,6 @@ fileprivate struct FfiConverterOptionTypeTrideTextureRef: FfiConverterRustBuffer
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeTrideTextureRef.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeTrideVertexAttributes: FfiConverterRustBuffer {
-    typealias SwiftType = TrideVertexAttributes?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeTrideVertexAttributes.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeTrideVertexAttributes.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -15568,31 +12139,6 @@ fileprivate struct FfiConverterSequenceTypeTrideBindingDescriptor: FfiConverterR
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeTrideBonePalette: FfiConverterRustBuffer {
-    typealias SwiftType = [TrideBonePalette]
-
-    public static func write(_ value: [TrideBonePalette], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeTrideBonePalette.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TrideBonePalette] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [TrideBonePalette]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeTrideBonePalette.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterSequenceTypeTrideBoundInput: FfiConverterRustBuffer {
     typealias SwiftType = [TrideBoundInput]
 
@@ -15618,23 +12164,73 @@ fileprivate struct FfiConverterSequenceTypeTrideBoundInput: FfiConverterRustBuff
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeTrideDatablockPart: FfiConverterRustBuffer {
-    typealias SwiftType = [TrideDatablockPart]
+fileprivate struct FfiConverterSequenceTypeTrideFrameBuiltIn: FfiConverterRustBuffer {
+    typealias SwiftType = [TrideFrameBuiltIn]
 
-    public static func write(_ value: [TrideDatablockPart], into buf: inout [UInt8]) {
+    public static func write(_ value: [TrideFrameBuiltIn], into buf: inout [UInt8]) {
         let len = Int32(value.count)
         writeInt(&buf, len)
         for item in value {
-            FfiConverterTypeTrideDatablockPart.write(item, into: &buf)
+            FfiConverterTypeTrideFrameBuiltIn.write(item, into: &buf)
         }
     }
 
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TrideDatablockPart] {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TrideFrameBuiltIn] {
         let len: Int32 = try readInt(&buf)
-        var seq = [TrideDatablockPart]()
+        var seq = [TrideFrameBuiltIn]()
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeTrideDatablockPart.read(from: &buf))
+            seq.append(try FfiConverterTypeTrideFrameBuiltIn.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeTrideFrameHandle: FfiConverterRustBuffer {
+    typealias SwiftType = [TrideFrameHandle]
+
+    public static func write(_ value: [TrideFrameHandle], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeTrideFrameHandle.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TrideFrameHandle] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [TrideFrameHandle]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeTrideFrameHandle.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeTrideFrameProblem: FfiConverterRustBuffer {
+    typealias SwiftType = [TrideFrameProblem]
+
+    public static func write(_ value: [TrideFrameProblem], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeTrideFrameProblem.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TrideFrameProblem] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [TrideFrameProblem]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeTrideFrameProblem.read(from: &buf))
         }
         return seq
     }
@@ -15660,31 +12256,6 @@ fileprivate struct FfiConverterSequenceTypeTrideGeneratorDescriptor: FfiConverte
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeTrideGeneratorDescriptor.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeTrideGeometryGroup: FfiConverterRustBuffer {
-    typealias SwiftType = [TrideGeometryGroup]
-
-    public static func write(_ value: [TrideGeometryGroup], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeTrideGeometryGroup.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TrideGeometryGroup] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [TrideGeometryGroup]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeTrideGeometryGroup.read(from: &buf))
         }
         return seq
     }
@@ -15768,31 +12339,6 @@ fileprivate struct FfiConverterSequenceTypeTrideMaterialGraphProblem: FfiConvert
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeTrideMaterialGraphValue: FfiConverterRustBuffer {
-    typealias SwiftType = [TrideMaterialGraphValue]
-
-    public static func write(_ value: [TrideMaterialGraphValue], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeTrideMaterialGraphValue.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TrideMaterialGraphValue] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [TrideMaterialGraphValue]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeTrideMaterialGraphValue.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterSequenceTypeTrideModuleBindingDescriptor: FfiConverterRustBuffer {
     typealias SwiftType = [TrideModuleBindingDescriptor]
 
@@ -15810,81 +12356,6 @@ fileprivate struct FfiConverterSequenceTypeTrideModuleBindingDescriptor: FfiConv
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeTrideModuleBindingDescriptor.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeTrideModuleFrame: FfiConverterRustBuffer {
-    typealias SwiftType = [TrideModuleFrame]
-
-    public static func write(_ value: [TrideModuleFrame], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeTrideModuleFrame.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TrideModuleFrame] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [TrideModuleFrame]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeTrideModuleFrame.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeTrideMorphTarget: FfiConverterRustBuffer {
-    typealias SwiftType = [TrideMorphTarget]
-
-    public static func write(_ value: [TrideMorphTarget], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeTrideMorphTarget.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TrideMorphTarget] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [TrideMorphTarget]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeTrideMorphTarget.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeTrideMutation: FfiConverterRustBuffer {
-    typealias SwiftType = [TrideMutation]
-
-    public static func write(_ value: [TrideMutation], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeTrideMutation.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TrideMutation] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [TrideMutation]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeTrideMutation.read(from: &buf))
         }
         return seq
     }
@@ -16168,31 +12639,6 @@ fileprivate struct FfiConverterSequenceTypeTrideRecordSkin: FfiConverterRustBuff
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeTrideSkinPart: FfiConverterRustBuffer {
-    typealias SwiftType = [TrideSkinPart]
-
-    public static func write(_ value: [TrideSkinPart], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeTrideSkinPart.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TrideSkinPart] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [TrideSkinPart]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeTrideSkinPart.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterSequenceOptionUInt32: FfiConverterRustBuffer {
     typealias SwiftType = [UInt32?]
 
@@ -16297,6 +12743,25 @@ public func eulerToQuat(euler: [Double], order: String) -> [Double] {
     uniffi_tride_ffi_fn_func_euler_to_quat(
         FfiConverterSequenceDouble.lower(euler),
         FfiConverterString.lower(order),$0
+    )
+})
+}
+/**
+ * The built-in packages a native host may offer its executor (the web-only ones left out), by id.
+ */
+public func frameBuiltIns() -> [TrideFrameBuiltIn] {
+    return try!  FfiConverterSequenceTypeTrideFrameBuiltIn.lift(try! rustCall() {
+    uniffi_tride_ffi_fn_func_frame_built_ins($0
+    )
+})
+}
+/**
+ * The address of the core's channel table (`TrideFrameFunctions`, static for the process); 0 in a
+ * build without the frame channel.
+ */
+public func frameFunctions() -> UInt64 {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+    uniffi_tride_ffi_fn_func_frame_functions($0
     )
 })
 }
@@ -16414,6 +12879,12 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_func_euler_to_quat() != 25503) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_tride_ffi_checksum_func_frame_built_ins() != 13979) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_tride_ffi_checksum_func_frame_functions() != 56007) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_tride_ffi_checksum_func_material_object_seed() != 29860) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -16435,7 +12906,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_func_tone_curve() != 5998) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_method_tridescene_active_camera() != 58061) {
+    if (uniffi_tride_ffi_checksum_method_tridescene_active_camera() != 9300) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_adapt() != 24906) {
@@ -16468,19 +12939,16 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_method_tridescene_current_state() != 7297) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_method_tridescene_datablock_mesh() != 35639) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_tride_ffi_checksum_method_tridescene_default_framing() != 47294) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_default_render_settings() != 47723) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_method_tridescene_deformed_mesh() != 41307) {
+    if (uniffi_tride_ffi_checksum_method_tridescene_drag_axes() != 33109) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_method_tridescene_drag_axes() != 33109) {
+    if (uniffi_tride_ffi_checksum_method_tridescene_draws_transparent() != 26081) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_emit_event() != 15225) {
@@ -16489,25 +12957,25 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_method_tridescene_end_audio() != 19419) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_method_tridescene_environment() != 39062) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_tride_ffi_checksum_method_tridescene_environment_frame() != 21429) {
+    if (uniffi_tride_ffi_checksum_method_tridescene_environment() != 43579) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_fire_trigger() != 21272) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_method_tridescene_generated_geometry() != 63076) {
+    if (uniffi_tride_ffi_checksum_method_tridescene_frame_handles() != 58771) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_method_tridescene_generator_flow() != 19517) {
+    if (uniffi_tride_ffi_checksum_method_tridescene_frame_pack_resources() != 26199) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_method_tridescene_generator_frames() != 56273) {
+    if (uniffi_tride_ffi_checksum_method_tridescene_frame_pack_still() != 47712) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_method_tridescene_generator_module_colors() != 21482) {
+    if (uniffi_tride_ffi_checksum_method_tridescene_frame_port() != 29533) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_tride_ffi_checksum_method_tridescene_frame_problems() != 31786) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_generator_module_transforms() != 36317) {
@@ -16543,13 +13011,10 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_method_tridescene_list_bindings() != 19929) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_method_tridescene_list_deformed_nodes() != 18167) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_tride_ffi_checksum_method_tridescene_list_generators() != 55859) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_method_tridescene_list_parametric_nodes() != 53329) {
+    if (uniffi_tride_ffi_checksum_method_tridescene_list_parametric_nodes() != 31628) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_material_graph() != 12346) {
@@ -16559,12 +13024,6 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_material_graph_slugs() != 3647) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_tride_ffi_checksum_method_tridescene_material_graph_values() != 62484) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_tride_ffi_checksum_method_tridescene_material_params() != 45436) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_node_worlds() != 40062) {
@@ -16588,13 +13047,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_method_tridescene_render_settings_with() != 1624) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_method_tridescene_request_full_frame() != 18476) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_tride_ffi_checksum_method_tridescene_reset() != 50110) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_reset_audio() != 61102) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_tride_ffi_checksum_method_tridescene_resource_bytes() != 37780) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_resume() != 10048) {
@@ -16621,13 +13080,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_method_tridescene_set_binding() != 53321) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_method_tridescene_set_changed_only() != 20563) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_tride_ffi_checksum_method_tridescene_set_core_levers() != 29463) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_tride_ffi_checksum_method_tridescene_set_draw_visibility() != 12155) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_set_image() != 61389) {
@@ -16636,7 +13089,10 @@ private var initializationResult: InitializationResult = {
     if (uniffi_tride_ffi_checksum_method_tridescene_set_inputs_json() != 64079) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tride_ffi_checksum_method_tridescene_set_viewport() != 49384) {
+    if (uniffi_tride_ffi_checksum_method_tridescene_set_render_overrides() != 1526) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_tride_ffi_checksum_method_tridescene_set_viewport() != 19186) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_tride_ffi_checksum_method_tridescene_subscribe_events() != 31122) {

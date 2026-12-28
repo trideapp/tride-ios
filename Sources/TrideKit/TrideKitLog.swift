@@ -97,8 +97,8 @@ public enum TrideKitLogLevel: Int, Sendable, CaseIterable, Comparable, CustomStr
     }
 }
 
-/// One line TrideKit writes: its level, its category (`TrideKitScene`, `PointerDispatcher`,
-/// `FilamentBridge`, `core`, …) and its text.
+/// One line TrideKit writes: its level, its category (`TrideKitScene`, `FilamentBridge`,
+/// `core`, …) and its text.
 public struct TrideKitLogEntry: Sendable, Equatable {
     public let level: TrideKitLogLevel
     public let category: String

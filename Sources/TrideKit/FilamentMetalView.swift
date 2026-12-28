@@ -2,41 +2,25 @@
 /// under `TrideSceneView` on iOS (macOS: `FilamentMetalView+AppKit.swift`).
 ///
 /// ## Public API (`@_spi(TrideTesting)`: Tride's own test hosts; apps use `TrideSceneView`)
-/// - `FilamentMetalView` — creates MTKView, builds the first non-nil `scene` once — at creation or on
-///   a later update — from the core's scene record (`TrideKitScene.loadByRecord`), and drives
-///   `render`/`dispose` through the coordinator.
-/// - `FilamentMetalView.RenderPolicy` (= `TrideSceneView.RenderPolicy`) — `.continuous` (every display frame, the default) or `.onDemand`
-///   (only frames with something new: the bridge's `needsRender`, raised by a tick that moved the
-///   scene, a resize, the app returning to the foreground). A paused scene draws on demand under
-///   either, unless its temporal anti-aliasing is on (`Coordinator.draws`).
-/// - `pixelScale` — drawable pixels per point (`nil` = the screen's): a soft scene at 2× on a 3× phone
-///   draws 44 % of the pixels, the compositor scales it up.
-/// - `preferredFPS` — how many times a second the view's own display link draws and wakes `scene`'s tick loop;
-///   `nil` = today's 60 draws and a tick every display frame. Changes live, nothing is recreated.
-///   Filament hears it with the screen's refresh rate (`RenderRate.filamentPace`): its dynamic
-///   resolution aims at the view's real frame time.
-/// - `renderOverrides` — the host's render knobs, handed to `scene` (`TrideKitScene.setRenderOverrides`)
-///   whenever the view's value changes; `nil` from the start leaves the scene's own knobs alone.
-/// - `scene` hears the view's size at every layout, touches or not (the camera the view draws
-///   through reaches the scene's ticks with it); `handlesTouches` gives it the view's finger too.
+/// - `FilamentMetalView` — makes the MTKView, builds the first non-nil `scene` once (`TrideKitScene.load(into:)`),
+///   drives `render` / `dispose` through the coordinator; without `scene` it only makes its bridge.
+/// - `RenderPolicy` — `.continuous` or `.onDemand` (only frames with something new: the bridge's `needsRender`);
+///   a paused scene draws on demand under either.
+/// - `pixelScale` — drawable pixels per point (`nil` = the screen's).
+/// - `preferredFPS` — draws a second and wakes of `scene`'s tick loop; `nil` = 60 draws, a tick every display
+///   frame. Filament hears it with the screen's refresh rate (`RenderRate.filamentPace`).
+/// - `renderOverrides` — handed to `scene` whenever the value changes; `nil` from the start leaves its knobs alone.
+/// - `scene` hears the view's size at every layout; `handlesTouches` gives it the view's finger too.
 ///
 /// ## Non-obvious constraints
-/// - Rendering stays on the main thread, driven by the view's own display link (MTKView's timer is paused):
-///   the window screen's link, resting while the window scene is in the background; no `UIApplication.shared`,
-///   so the view builds in app extensions too. The rules both platforms share (load,
-///   rate, knobs, pace, the frame by distance) are `SceneViewCoordinator`'s; UIKit's pieces stay here.
+/// - Main thread, the view's own display link (MTKView's timer is paused); no `UIApplication.shared`, so the view
+///   builds in app extensions. The rules both platforms share are `SceneViewCoordinator`'s.
 /// - One view loads one scene: another scene needs a new view identity (`.id(…)`).
-/// - `.onDemand` suits scenes without temporal effects (no TAA): a paused or off-screen scene then
-///   costs no GPU at all. A frame Filament skips keeps `needsRender` up — the next display frame retries.
-/// - By the view's distance from the screen (`ScreenDistance`), whatever the policy:
-///   only a view showing on screen draws; one within a screen of it keeps its swap chain and renderer,
-///   one further (or out of its window) gives them back and its layer keeps the last frame; a memory
-///   warning takes them from near views too and shrinks far views' layers. The scene keeps ticking.
-/// - The view is opaque unless the scene's environment frame is transparent: then the
-///   layer lets what lies under the view show where nothing is drawn (the bridge's swap chain is
-///   `CONFIG_TRANSPARENT`, the frame premultiplied), set once the scene is attached in `onLoaded`.
-/// - A scene the core hands no record of is not built: `onLoadError` gets `TrideKitSceneNotBuiltError`
-///   with the core's words. Without `scene` the view only makes its bridge (a host that drives it).
+/// - A frame Filament skips keeps `needsRender` up: the next display frame retries.
+/// - By the view's distance from the screen (`ScreenDistance`): only a view on screen draws; one more than a screen
+///   away (or a memory warning) gives its swap chain and renderer back, its layer keeps the last frame.
+/// - Opaque unless the scene's environment frame is transparent (set once the scene is attached in `onLoaded`).
+/// - A scene the core packs no frames for is not built: `onLoadError` gets `TrideKitSceneNotBuiltError`.
 
 #if (os(iOS) || targetEnvironment(macCatalyst)) && canImport(SwiftUI) && canImport(MetalKit) && canImport(TrideKitFilamentBridge)
 
@@ -225,7 +209,7 @@ import TrideKitFilamentBridge
         }
 
         /// An iPhone app draws at most 60 a second unless its Info.plist opts out.
-        @MainActor private static let phoneHeldAt60: Bool = {
+        @MainActor static let phoneHeldAt60: Bool = {
             UIDevice.current.userInterfaceIdiom == .phone
                 && (Bundle.main.object(forInfoDictionaryKey: "CADisableMinimumFrameDurationOnPhone") as? Bool) != true
         }()
@@ -438,6 +422,16 @@ final class PointerMTKView: MTKView {
         drawLink = link
         linkScreen = screen
         drawPacer.reset()
+        tellDisplayFrame(CACurrentMediaTime())
+    }
+
+    /// The display's clock for the scene's share of a frame, on the executor's path alone.
+    private func tellDisplayFrame(_ timestamp: CFTimeInterval) {
+        guard let scene, scene.drawsThroughFrameExecutor, let linkScreen else { return }
+        let pace = RenderRate.filamentPace(
+            drawRate: drawRate, screenMaximum: linkScreen.maximumFramesPerSecond,
+            phoneHeldAt60: FilamentMetalView.Coordinator.phoneHeldAt60)
+        scene.displayFrame(at: timestamp, refreshRate: pace.refreshRate)
     }
 
     /// The window scene moved to another screen: a running link is made anew on it (`true`).
@@ -467,6 +461,7 @@ final class PointerMTKView: MTKView {
 
     fileprivate func displayFrame(_ link: CADisplayLink) {
         if followScreen() { return }
+        tellDisplayFrame(link.timestamp)
         guard let coordinator = delegate as? FilamentMetalView.Coordinator else { return }
         guard drawPacer.admit(link.timestamp, linkPeriod: link.targetTimestamp - link.timestamp,
                               displayHz: coordinator.displayRefreshRate) else { return }

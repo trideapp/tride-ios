@@ -1,82 +1,26 @@
-/// Orchestrates uniffi `TrideScene` ticks, pointer dispatch, and optional Filament attachment for iOS and macOS hosts.
+/// Orchestrates uniffi `TrideScene` ticks, the scene's signals and its view for iOS and macOS hosts.
 ///
 /// ## Public API
-/// - `TrideKitScene` — owns Rust scene handle, `PointerDispatcher`, `TickDriver`, and weak `FilamentBridge` hookup.
-/// - `setViewCameraOrbit(yaw:pitch:distanceScale:)` — host-driven orbit of the default viewport camera.
-/// - `subscribeEvents` / `subscribeStateChanges` / `unsubscribe` + `layerCount`, `layerId(at:)`,
-///   `layerName(at:)`, `layerCurrentState(at:)`, `currentState(ofLayer:)` — what the scene tells
-///   the host: `TrideKitEvent`, `TrideKitStateChange`, `TrideKitSubscription`.
-/// - `inputsJSON()` / `setInputs(json:strict:)` — the scene's inputs for a settings screen (every input with
-///   its kind, limits and labels; kind `.string` is text) and a checked batch write: the report
-///   (`TrideKitInputsReport`) names what was applied, refused with a code, unknown or untouched.
-/// - `advance(scriptJSON:)` — replay a host script in one call and show its final state: open a
-///   scene "at minute 25" of its timer.
-/// - `tickMode` / `defaultTickMode` (`TrideKitTickMode`) — the steps on the preparation queue (the
-///   default) or on the main thread (the old mode, kept as a way back until a later release removes it).
-/// - Sound the scene hears (`TrideKitScene+Audio`): `attachAudioTrack(url:input:loop:)`,
-///   `attachAudioPlayer(_:input:)`, `attachAudioEngine(_:node:input:)`, `detachAudio(input:)`,
-///   `audioInputs`.
-/// - The app's pictures for image inputs (`TrideKitScene+Images`): `setImage(_:data:)`,
-///   `setImage(_:cgImage:)`, `imageLoading(_:)`, `clearImage(_:)` (each throws for a name that is
-///   no image input), `imageInput(_:)`; status changes arrive as `image.<input>` events through
-///   `subscribeEvents`.
-/// - `setViewport(size:)` / `pointer(_:at:)` / `pick(at:)` — touches for the scene's listeners
-///   the core picks and runs taps and drags; the view (`TrideSceneView`,
-///   `FilamentMetalView(scene:handlesTouches:)`) reports its size here always, its touches on request.
-/// - `bindInput(_:to:mapping:)` / `unbindInput(_:)` / `boundInputs()` — the app binds a source it
-///   measures (`TrideInputSource`: its scroll view's speed or the scene's pass through it) to one
-///   of the scene's number inputs; the scene never names the source.
-/// - `scroll(offset:extent:sceneTop:sceneHeight:)` / `dragAxes()` — the app's scroll view, for the
-///   inputs bound to a scroll source; the app calls it, nothing observes a view yet.
-/// - `setRenderOverrides(_:)` / `renderOverrides` / `sceneRenderSettings` — the host's render knobs
-///   (`TrideRenderOverrides`: MSAA and dynamic resolution both ways; bloom, shadows, depth of field off) over the scene's
-///   render settings, the knobs set, and the settings the scene's designer chose. Cleared over a
-///   scene without render settings, the view draws as a new one (`restoreInitialRenderSettings`).
-/// - `frameStats()` — whether the view showing the scene keeps up (`TrideFrameStats`): frames drawn and
-///   dropped by the GPU, vsyncs the main thread missed, late background steps, GPU time, dynamic resolution scale.
-/// - `moduleInstanceCounts()` — per generator, the clones the core evaluated and the bridge draws
-///   (test / debug introspection, `TrideModuleInstanceCount`); `renderSettingsDictionary()` — the
-///   render settings as the bridge takes them, knobs applied (test hosts try variants).
+/// - `TrideKitScene` — owns the Rust scene, `TickDriver` and a weak `FilamentBridge`; its view draws the core's
+///   frame packets alone (`+FrameExecutor`); sound is `+Audio`, the app's pictures `+Images`.
+/// - Signals (`subscribeEvents`, `subscribeStateChanges`), layers, inputs (`inputsJSON`, `setInputs`, `bindInput`),
+///   touches (`setViewport`, `pointer`, `pick`), the page (`scroll`, `dragAxes`), `advance(scriptJSON:)`, the free
+///   camera (`setViewCameraOrbit`), render knobs (`setRenderOverrides`), `frameStats()`.
 ///
 /// ## Non-obvious constraints
-/// - Threads (`ThreadRule.swift`): calls that step, draw, touch, subscribe or attach are `@MainActor` and
-///   stop a Swift 5 caller off the main thread AT the call; the runtime-only calls (`setBinding`,
-///   `trigger`, `setInputs`, `getBinding`, `availableBindings`, `currentState`, layers, `bindInput`, …) are
-///   `nonisolated`.
-/// - Ticks run even when Metal bridge is nil so headless smoke tests still advance SM state.
-/// - The tick loop's steps run on TrideKit's preparation queue (`tickMode`): a wake applies
-///   the frame the queue finished, then queues the next tick — the picture one display frame behind.
-///   Scene signals reach handlers on the main actor right AFTER their tick's mutations went to the
-///   bridge (the frame that shows them), in the order the runtime produced them; `currentState()`
-///   stays the LAST layer's state, as the last finished tick left it. `tickOnce`, `advance`,
-///   `reset`, `pause`, `pick`, `attachBridge` and new render knobs apply the frame in flight first
-///   (`settleFrame`). `tickMode` `.mainThread` is the old path, kept as a way back until a later release removes it. Subscribe before `play()` to see the initial `onEnter` events.
-/// - The zero-time step attaching runs (the view's first frame, whole) and the one new render knobs run
-///   are TrideKit's, not the host's: their signals wait and reach the handlers ahead of the next step's
-///   (`play()`'s first, `tickOnce`, `advance`), never inside the call that attached (a SwiftUI view update).
-/// - Ticks are changed-only: a value holds until the core writes it again. Ticks before
-///   `attachBridge` reach no renderer, so attaching asks the core for a full frame first. After
-///   `reset()` the core's frame is whole: an animated render setting it does not carry goes back
-///   to the scene's own value.
-/// - A re-evaluated trunk shows one tick later (PointerDispatcher); `pause()`, a paused
-///   `tickOnce` and `advance` show it at once.
-/// - Before every step (`tickOnce`, the tick loop, `advance`) each attached sound tells the runtime
-///   what sounds now.
-/// - A step after a move of the bridge's default camera sends it with `set_viewport` first (Look at Camera tags turn toward it on that step).
-/// - The showing view's render rate (`preferredFPS`) paces the tick loop's wakes; the core
-///   still steps 60 Hz over the elapsed time.
-/// - The render knobs lay over the scene's settings in the core, never here; no knob = the scene's
-///   settings exactly. A change re-applies them on the same bridge and hands the core's whole frame
-///   out again, so an animated bloom strength, saturation, fog colour or pixelation stays where the
-///   scene's animation has it; an on-demand view draws one frame.
-/// - One view at a time: attaching while another live view shows the scene moves it to the new view
-///   and reports a `.runtime` diagnostic (subject `view`); the earlier view keeps its last frame.
-/// - A view builds the scene from the core's scene record (`load(into:)`), never from the file's glTF;
-///   a scene the core hands no record of is not built (`TrideKitSceneNotBuiltError`). What the scene
-///   draws only in part (a `requires` iOS does not draw, a material without values the record lacks)
-///   is said once (`partialDrawNotice`, diagnostic `partialDraw`).
-/// - The core keeps no glTF carrier of an older file past the load: a view built at any time draws
-///   the same meshes from the core's record and datablocks.
+/// - Threads (`ThreadRule.swift`): calls that step, draw, touch, subscribe or attach are `@MainActor` and stop a
+///   Swift 5 caller off the main thread AT the call; the runtime-only calls (`setBinding`, …) are `nonisolated`.
+/// - Ticks run without a bridge too: a headless scene still advances.
+/// - The tick loop steps on TrideKit's preparation queue (`tickMode`): a wake applies the frame the queue
+///   finished, then queues the next tick — the picture one display frame behind. Handlers hear a tick's signals
+///   right AFTER its frame went to the view; `tickOnce`, `advance`, `reset`, `pause`, `pick` and `attachBridge`
+///   apply the frame in flight first (`settleFrame`), new render knobs wait for none.
+/// - The zero-time step of an attach is TrideKit's: its signals reach the handlers ahead of the next step's,
+///   never inside the call that attached (a SwiftUI view update). Subscribe before `play()` for `onEnter`.
+/// - Before every step each sound tells the runtime what sounds now, and a moved default camera goes with
+///   `set_viewport` (Look at Camera tags turn on that step).
+/// - `preferredFPS` paces the wakes; the core still steps 60 Hz. The render knobs are laid in the core, never here.
+/// - One live view at a time: attaching elsewhere moves the scene and reports `.runtime` (subject `view`).
 
 import Foundation
 import Observation
@@ -93,12 +37,12 @@ import TrideKitFilamentBridge
 import AppKit
 #endif
 
-/// Signpost intervals for Instruments (`tick`, `dispatch`): free unless a trace records them.
+/// Signpost intervals for Instruments (`tick`): free unless a trace records them.
 private let signposts = OSSignposter(subsystem: "studio.tride.kit", category: "Performance")
 
 // MARK: - Scene signals
 
-/// Clones of one generator: evaluated by the core, drawn by the bridge (`moduleInstanceCounts()`).
+/// Clones of one generator: evaluated by the core, drawn by the view (`moduleInstanceCounts()`).
 @_spi(TrideTesting) public struct TrideModuleInstanceCount: Equatable, Sendable {
     public let generator: String
     public let evaluated: Int
@@ -159,9 +103,8 @@ public struct TrideKitSubscription: Hashable, Sendable {
 typealias SceneSignal = SceneSignalInbox.Signal
 
 /// Takes the runtime's callbacks during `TrideScene.tick` — they fire synchronously on the ticking
-/// thread (the preparation queue or the main thread), BEFORE the tick's mutations reach the bridge —
-/// and keeps them, in order, until the tick's frame is applied and `TrideKitScene` hands them to the
-/// host after dispatch.
+/// thread (the preparation queue or the main thread), BEFORE the tick's frame reaches the view —
+/// and keeps them, in order, until that frame is applied and `TrideKitScene` hands them to the host.
 final class SceneSignalInbox: TrideOutgoingEventListener, TrideLayerStateChangeListener,
     @unchecked Sendable
 {
@@ -238,16 +181,81 @@ public final class TrideKitScene {
     @ObservationIgnored let hostImages = HostImageStore()
     @ObservationIgnored var imageRequests = HostImageRequests()
 
-    let dispatcher: PointerDispatcher
+    /// Where the `TrideMaterials` plugin's libraries are looked for: the scene's bundle, then the app's.
+    @ObservationIgnored let materialBundles: [Bundle]
 
-    /// Scene signals of the running tick, drained after dispatch.
+    /// The tick queue's handle of the frame executor that draws the scene, nil before a view built it.
+    @ObservationIgnored
+    var frameExecutor: FilamentFrameExecutor?
+    /// What the executor's last `apply` said.
+    @ObservationIgnored
+    var frameApplied = FilamentFrameApplied()
+    /// The background held the last `apply`: the packet waits in the executor, and with it everything after.
+    @ObservationIgnored
+    var executorHeld = false
+    /// The resource portion applied, the rest of its full frame not packed yet (`loadThroughExecutor`).
+    @ObservationIgnored
+    var frameRestDue = false
+    /// The wait for the executor's first full frame after the attach, nil once it is in
+    /// (`TrideKitScene+FrameExecutor`): the view draws nothing new meanwhile.
+    @ObservationIgnored
+    var executorSettle: ExecutorSettle?
+    /// The executor gave up waiting for the rest of a full frame (Am. A, R7): the view shows
+    /// what came, and a standing scene steps without time once a second until the frame is whole
+    /// (`TrideKitScene+FrameExecutor`). nil otherwise.
+    @ObservationIgnored
+    var executorRest: ExecutorRest?
+    /// Whether the app heard that this first show's rest does not come (R7): once a show.
+    @ObservationIgnored
+    var firstShowStall = FirstShowStall()
+    /// How this show's executors fared (`TrideKitScene+FrameExecutor`).
+    @ObservationIgnored
+    var executorShow = ExecutorShow()
+    /// The view `frameExecutor` draws in. From a load to the attach the scene is still shown in the view
+    /// before, which hears nothing of the new executor.
+    @ObservationIgnored
+    weak var executorView: FilamentBridge?
+    /// The executor's `apply` calls since load (`preparationReport`).
+    @ObservationIgnored
+    var executorApplies = 0
+    /// The core has something to pack that no pack took yet — knobs that moved, or the executor's word
+    /// (`needsPack`): a pause and the end of a wait for a frame pack it (`packStanding`).
+    @ObservationIgnored
+    var packDue = false
+    /// A standing pack asked for by the executor is queued / while a frame was in flight.
+    @ObservationIgnored
+    var packQueued = false
+    @ObservationIgnored
+    var packAgain = false
+    /// What the display frame gives the executor on the main thread, and when the call in progress uses
+    /// it up (nil: no call with a share), `TrideKitScene+FrameExecutor`.
+    @ObservationIgnored
+    var frameShare = FrameShare()
+    @ObservationIgnored
+    var shareEnds: Double?
+    /// When the executor's last `apply` returned: what the call does after it is its tail.
+    @ObservationIgnored
+    var lastApplyEnd = 0.0
+    /// TrideKit's whole work on the main thread by display frame, while the executor draws the scene.
+    @ObservationIgnored
+    var mainBook = MainBook()
+    /// `play()` came while the first frame was waited for: the core hears of it when the wait ends.
+    @ObservationIgnored
+    var resumeDue = false
+
+    /// Scene signals of the running tick, drained once its frame is applied.
     private let signals = SceneSignalInbox()
-    /// Signals of the zero-time steps TrideKit runs itself to hand the view the whole frame (a view
-    /// attached, render knobs re-applied) — handed out ahead of the next step's, not inside the call
+    /// Signals of the zero-time step TrideKit runs itself to hand a new view the whole frame — handed out ahead of the next step's, not inside the call
     /// that attached (a SwiftUI view update): the initial `onEnter` events reach the handlers
     /// subscribed before `play()`, as the first step's.
     @ObservationIgnored
     private var heldSignals: [SceneSignal] = []
+    /// Signals on their way to the handlers, in the runtime's order (`deliverSignals`).
+    @ObservationIgnored
+    private var untold: [SceneSignal] = []
+    /// `deliverSignals` is at its queue: a step a handler makes adds to it and leaves the telling to it.
+    @ObservationIgnored
+    private var telling = false
     @ObservationIgnored
     private var eventHandlers: [(id: UInt64, handler: @MainActor (TrideKitEvent) -> Void)] = []
     @ObservationIgnored
@@ -267,7 +275,7 @@ public final class TrideKitScene {
     private var nextSubscriptionId: UInt64 = 1
 
     @ObservationIgnored
-    private weak var bridge: FilamentBridge?
+    private(set) weak var bridge: FilamentBridge?
     /// The bridge of the view showing the scene, `nil` once disposed (the adaptive-load feed's counters).
     var attachedBridge: FilamentBridge? { bridge.flatMap { $0.isDisposed ? nil : $0 } }
     /// The adaptive-load policy's state (`TrideKitScene+Adaptation`).
@@ -278,11 +286,6 @@ public final class TrideKitScene {
     /// What the last `set_viewport` carried: a tick sends it again only when the view or its camera moved.
     @ObservationIgnored
     private var sentViewport: (size: CGSize, camera: TrideHostCamera?)?
-    /// A fast-forward's final state that ran before the bridge was attached — dispatched first on
-    /// `attachBridge`: mutations are deltas, a later tick would not repeat them.
-    @ObservationIgnored
-    private var pendingAdvance: [TrideMutation] = []
-
     @ObservationIgnored
     private var tickDriver: TickDriver?
 
@@ -303,11 +306,6 @@ public final class TrideKitScene {
         didSet {
             guard tickMode != oldValue else { return }
             settleFrame()
-            dispatcher.defersTrunks = tickMode == .mainThread
-            // A trunk the main-thread tick deferred has no next deferral to wait for.
-            if tickMode == .background, let bridge, dispatcher.flushDeferredTrunks(into: bridge) {
-                bridge.setNeedsRender()
-            }
         }
     }
 
@@ -318,7 +316,7 @@ public final class TrideKitScene {
 
     /// The frame the preparation queue is making; at most one per scene.
     @ObservationIgnored
-    private var inFlight: PreparedFrame?
+    var inFlight: PreparedFrame?
     /// Time of the wakes that found the frame unfinished — handed to the next tick.
     @ObservationIgnored
     private var carriedMs: Float = 0
@@ -334,16 +332,10 @@ public final class TrideKitScene {
     /// it updates when it changes.
     public private(set) var isPlaying: Bool = false
 
-    /// Why the scene is drawn only in part — a `requires` iOS does not draw yet, a material without
-    /// values the record does not carry yet; `nil` = drawn whole. The same text went to the
-    /// diagnostics (`partialDraw`).
+    /// Why the scene is drawn only in part, in the core's words; `nil` = drawn whole. The same text went
+    /// to the diagnostics (`partialDraw`).
     @_spi(TrideTesting) @ObservationIgnored
     public private(set) var partialDrawNotice: String?
-
-    /// The scene as the view built it from the core's record — the dispatcher addresses nodes,
-    /// lights and cameras through it. `nil` until a view built it.
-    @ObservationIgnored
-    private(set) var recordScene: RecordScene?
 
     /// Load a `.trd` on the calling (main) actor. For a large scene prefer `load(_:)`, which reads the
     /// archive off the main thread.
@@ -390,14 +382,8 @@ public final class TrideKitScene {
 
     private init(parsed: Parsed, bundle: Bundle?) throws {
         self.trideScene = parsed.scene
-        // Only the pointers whose value moved; the bridge holds the rest.
-        try trideScene.setChangedOnly(enabled: true)
-        self.dispatcher = PointerDispatcher(scene: trideScene)
+        self.materialBundles = PrecompiledMaterials.bundles(scene: bundle)
         self.tickMode = Self.defaultTickMode
-        dispatcher.defersTrunks = tickMode == .mainThread
-        dispatcher.materialBundles = PrecompiledMaterials.bundles(scene: bundle)
-        dispatcher.report = { [weak self] in self?.note($0) }
-        dispatcher.hostImages = hostImages
         _ = try trideScene.subscribeEvents(listener: signals)
         _ = try trideScene.subscribeLayerStateChanges(listener: signals)
         CoreNotices.open(self)
@@ -418,14 +404,6 @@ public final class TrideKitScene {
     /// declare.
     nonisolated public func getBinding(_ name: String) throws -> TrideValue {
         try trideScene.getBinding(name: name)
-    }
-
-    /// The render settings as the bridge takes them (`FilamentBridge.applyRenderSettings`), the host's
-    /// knobs applied: a test host copies it, changes one setting and applies the variant (TrideTestApp's
-    /// edge-flicker probe). `nil` when the scene authors none and no knob is set.
-    @_spi(TrideTesting) public func renderSettingsDictionary() -> [String: Any]? {
-        TrideKitThreadRule.requireMain()
-        return appliedRenderSettings().map(RenderSettingsDictionary.make)
     }
 
     /// The host's render knobs over the scene's render settings; `nil` = the scene's settings exactly.
@@ -452,27 +430,30 @@ public final class TrideKitScene {
         TrideKitThreadRule.requireMain()
         let knobs = overrides == TrideRenderOverrides() ? nil : overrides
         guard knobs != renderOverrides else { return }
-        settleFrame()
         renderOverrides = knobs
-        guard let bridge, !bridge.isDisposed else { return }
-        applyRenderSettings(to: bridge)
-        // Re-applying returned the animated settings to the scene's own: the core's whole frame
-        // hands out what its animation has them at.
-        handOutWholeFrame()
-        bridge.setNeedsRender()
+        // The core keeps them beside its inputs: nothing here waits for the step under way.
+        if frameExecutor != nil { handKnobsToCore() }
     }
 
     /// Per generator with module symbols (cloner clones, L-system modules): how many instances the
-    /// core evaluated and how many the attached bridge draws — test / debug introspection (a device
-    /// check reads «all 40 000 drawn» instead of guessing by eye). `drawn` is 0 without a bridge.
+    /// core evaluated and how many the attached view draws — test / debug introspection (a device
+    /// check reads «all 40 000 drawn» instead of guessing by eye). `drawn` is 0 without a view: the
+    /// instances of the batch renderables of the generator's node (`renderable/node/{uid}/batch/…`,
+    /// `executorEntities`), each while shown.
     @_spi(TrideTesting) public func moduleInstanceCounts() -> [TrideModuleInstanceCount] {
         TrideKitThreadRule.requireMain()
+        waitForWholeFrame()
+        let entities = drawnEntities()
         return trideScene.listGenerators().compactMap { generator in
             guard !generator.modules.isEmpty else { return nil }
             let evaluated = generator.modules.reduce(0) { sum, module in
                 sum + trideScene.generatorModuleTransforms(id: generator.id, symbol: module.symbol).count / 64
             }
-            let drawn = bridge?.moduleInstanceCount(generator.id) ?? 0
+            var drawn = 0
+            if let bridge, let node = generator.nodeUid {
+                drawn = entities.filter { $0.key.hasPrefix("renderable/node/\(node)/batch/") }
+                    .reduce(0) { $0 + max(0, bridge.drawnInstanceCount(ofEntity: $1.value)) }
+            }
             return TrideModuleInstanceCount(generator: generator.id, evaluated: evaluated, drawn: drawn)
         }
     }
@@ -495,79 +476,50 @@ public final class TrideKitScene {
         }
     }
 
-    /// What the scene draws only in part: added to `partialDrawNotice` (the build's reasons joined
-    /// by `; `, as Android) and said once to the diagnostics.
-    func notePartialDraw(_ notice: String) {
-        partialDrawNotice = partialDrawNotice.map { "\($0); \(notice)" } ?? notice
-        note(TrideKitDiagnostic(kind: .runtime, subject: "partialDraw", message: notice))
-    }
+    /// The code of a scene drawn in part when the core gave none: the core's own (`frame_failures.rs`).
+    nonisolated static let partialDrawCode = "host"
 
-    /// Build the scene in `bridge` from the core's scene record — what `FilamentMetalView` does. A
-    /// scene the core hands no record of is not built: `TrideKitSceneNotBuiltError`.
-    @_spi(TrideTesting) public func load(into bridge: FilamentBridge) throws {
-        guard let record = trideScene.sceneRecord() else {
-            let error = TrideKitSceneNotBuiltError(reason: "the runtime handed no scene record")
-            note(TrideKitDiagnostic(kind: .load, subject: "scene", message: error.message))
-            throw error
+    /// The core's problems of the node materials' records (a stale one, a package the archive does not hold
+    /// or the core refused), each in the core's words under its code: no packet carries them.
+    private func tellMaterialRecordProblems() {
+        for problem in trideScene.materialGraphProblems() {
+            note(TrideKitDiagnostic(kind: .load, subject: problem.slug, message: problem.message, code: problem.code))
         }
-        try loadByRecord(record, into: bridge)
     }
 
-    /// Build the scene in `bridge` from the core's `record` (`RecordScene`). The dispatcher binds to
-    /// its table at `attachBridge`, and the core says each node's visibility to the renderer
-    /// (`/node/{uid}/drawVisible`). A `requires` iOS does not draw is said once (`partialDraw`).
-    @_spi(TrideTesting) public func loadByRecord(_ record: TrideSceneRecord, into bridge: FilamentBridge) throws {
-        let built = RecordScene(record: record)
+    /// What the scene draws only in part: added to `partialDrawNotice` (the reasons joined
+    /// by `; `, as Android) and said once to the diagnostics, under the core's `code` when it gave one.
+    func notePartialDraw(_ notice: String, code: String? = nil) {
+        partialDrawNotice = partialDrawNotice.map { "\($0); \(notice)" } ?? notice
+        note(TrideKitDiagnostic(
+            kind: .runtime, subject: "partialDraw", message: notice, code: code ?? Self.partialDrawCode))
+    }
+
+    /// Build the scene in `bridge` — what `FilamentMetalView` does: the frame executor opened on it and the
+    /// scene's resources asked for. A scene the core hands no frames of is not built
+    /// (`TrideKitSceneNotBuiltError`), one the bridge refuses ends with the bridge's error.
+    @_spi(TrideTesting) public func load(into bridge: FilamentBridge) throws {
+        if frameExecutor != nil {
+            // The frame in flight was packed for the executor of the view it shows in now: it lands there
+            // before that executor goes.
+            settleFrame()
+            // A wait for that view's frame ends here.
+            executorRest = nil
+            if let settle = executorSettle {
+                executorSettle = nil
+                if resumeDue { tellResumed() }
+                for body in settle.onWhole { body() }
+            }
+            // The view may live on: what its executor says from here on is its own.
+            executorView?.frameExecutorPump = nil
+            executorView?.pumpFrameExecutor(in: 0)
+            executorView = nil
+            frameExecutor = nil
+        }
         // A new build says its own reasons only.
         partialDrawNotice = nil
-        try bridge.loadScene(places: built.places)
-        recordScene = built
-        if let notice = RecordScene.requiresNotice(record.requires) { notePartialDraw(notice) }
-        do {
-            try trideScene.setDrawVisibility(enabled: true)
-        } catch {
-            note(TrideKitDiagnostic(kind: .runtime, subject: "drawVisibility", message: error.localizedDescription))
-        }
-    }
-
-    /// Once the meshes are built: the materials drawn without values the record does not carry yet
-    /// (`FilamentBridge.standardMaterialGaps`), by slug, said once — such a frame is drawn in part.
-    /// The same text as Android's `RecordScene.gapsNotice`.
-    static func recordGapsNotice(_ gaps: [String: [String]]) -> String? {
-        guard !gaps.isEmpty else { return nil }
-        let each = gaps.keys.sorted().map { "'\($0)' without its \(gaps[$0, default: []].joined(separator: ", "))" }
-        return "the scene draws " + each.joined(separator: "; ")
-    }
-
-    /// Each node's, light's and camera's place and its world matrix composed from the record in
-    /// `Double` (`RecordScene.worlds`), by node uid and light / camera id; `[:]` before a view. For
-    /// checks against what Filament composed (`FilamentBridge.worldTransform(atIndex:)`).
-    @_spi(TrideTesting) public func recordWorlds() -> [String: (place: Int, world: [Double])] {
-        guard let recordScene else { return [:] }
-        let worlds = RecordScene.worlds(of: recordScene.places)
-        var out: [String: (place: Int, world: [Double])] = [:]
-        for (id, place) in recordScene.placeById {
-            out[id] = (place, worlds[place])
-        }
-        return out
-    }
-
-    /// The palette check (the parity gate): every palette the core handed last against the one
-    /// gltfio's `updateBoneMatrices` rule makes of the worlds the attached view's TransformManager
-    /// composed (`BonePaletteCheck`); `nil` before `attachBridge`.
-    @_spi(TrideTesting) public func bonePaletteCheck() -> BonePaletteCheck.Result? {
-        guard let bridge, !bridge.isDisposed, let recordScene else { return nil }
-        // A skin cut into parts: each part's palette names its own joints (the decoder's cut), as
-        // the meshes were drawn — read at upload, so a released source changes nothing here.
-        return BonePaletteCheck.measure(
-            palettes: Array(dispatcher.lastBonePalettes.values), skins: recordScene.skins,
-            partJoints: dispatcher.skinPartJoints, world: { bridge.worldTransform(atIndex: $0)?.map(\.floatValue) })
-    }
-
-    /// The bone palette the core handed last per mesh row and skin part, ordered by both — what the
-    /// attached view bends its skins with; `[]` before `attachBridge`.
-    @_spi(TrideTesting) public func bonePalettes() -> [TrideBonePalette] {
-        dispatcher.lastBonePalettes.keys.sorted().compactMap { dispatcher.lastBonePalettes[$0] }
+        executorShow = ExecutorShow()
+        try loadThroughExecutor(into: bridge)
     }
 
     /// The world matrix of every node, light and camera the attached view draws, as its
@@ -575,15 +527,60 @@ public final class TrideKitScene {
     /// one the view has no entity for is left out. For checks (the parity gate); `[:]` before
     /// `attachBridge`.
     @_spi(TrideTesting) public func nodeWorlds() -> [String: [Float]] {
+        waitForWholeFrame()
         guard let bridge, !bridge.isDisposed else { return [:] }
-        return dispatcher.worlds(on: bridge)
+        var out: [String: [Float]] = [:]
+        for (address, entity) in executorEntities(on: bridge) {
+            guard let slash = address.firstIndex(of: "/"),
+                  ["node", "light", "camera"].contains(address[..<slash]),
+                  let world = bridge.worldTransform(ofEntity: entity) else { continue }
+            out[String(address[address.index(after: slash)...])] = world.map(\.floatValue)
+        }
+        return out
+    }
+
+    /// The scene camera the attached view draws through, by camera id; nil for the view's own
+    /// camera or no view. For checks: the camera whose entity Filament has on the View.
+    @_spi(TrideTesting) public var drawnCamera: String? {
+        waitForWholeFrame()
+        guard let bridge, !bridge.isDisposed else { return nil }
+        let seen = bridge.viewCameraEntity
+        guard seen != 0 else { return nil }
+        let prefix = "camera/"
+        return executorEntities(on: bridge)
+            .first { $0.key.hasPrefix(prefix) && $0.value == seen }
+            .map { String($0.key.dropFirst(prefix.count)) }
+    }
+
+    /// The Filament entity of each object the attached view draws, by the address the core gives it
+    /// (`node/{uid}`, `light/{id}`, `camera/{id}`, `renderable/node/{uid}/…`), as
+    /// `FilamentBridge.frameExecutorEntity(ofHandle:)` gives one; `[:]` before `attachBridge`. For checks.
+    @_spi(TrideTesting) public func drawnEntities() -> [String: Int32] {
+        bridge.map { $0.isDisposed || frameExecutor == nil ? [:] : executorEntities(on: $0) } ?? [:]
+    }
+
+    private func executorEntities(on bridge: FilamentBridge) -> [String: Int32] {
+        let handles: [TrideFrameHandle]
+        do {
+            handles = try trideScene.frameHandles()
+        } catch {
+            note(TrideKitDiagnostic(kind: .runtime, subject: "frameHandles", message: error.localizedDescription))
+            return [:]
+        }
+        var out: [String: Int32] = [:]
+        for h in handles {
+            let entity = bridge.frameExecutorEntity(ofHandle: h.handle)
+            if entity != 0 { out[h.address] = entity }
+        }
+        return out
     }
 
     /// Wire the scene to the bridge its view built it in (`load(into:)`; `FilamentMetalView`'s
-    /// `onLoaded`). Another bridge later takes the scene over (a view shown again). A bridge the
-    /// scene was not built in is addressed by the core's record all the same.
+    /// `onLoaded`). Another bridge later takes the scene over (a view shown again). A scene no view built
+    /// draws nothing, said once; it runs all the same.
     @_spi(TrideTesting) public func attachBridge(_ bridge: FilamentBridge) {
         TrideKitThreadRule.requireMain()
+        let began = CACurrentMediaTime()
         // The frame in flight was prepared for the view it shows in now: it lands there first.
         settleFrame()
         // One view shows one scene: a view still showing it stops following it from here on.
@@ -595,49 +592,67 @@ public final class TrideKitScene {
         self.bridge = bridge
         // The frame statistics are this scene's in this view: from zero, whatever the view counted before.
         bridge.resetFrameCounts()
-        // The pixelation pass lays its blocks where the core's grid says.
-        bridge.pixelationGridSource = Self.corePixelationGrid
         // The default camera stands where the core frames the scene for the view's aspect.
-        bridge.defaultFramingSource = coreDefaultFraming()
-        // The table the scene was built by (`load(into:)`); a bridge a host built itself is
-        // addressed by the same table, read from the core's record.
-        if let table = recordScene ?? trideScene.sceneRecord().map(RecordScene.init(record:)) {
-            dispatcher.bind(to: bridge, record: table)
-        } else {
+        timed("framing") { bridge.defaultFramingSource = coreDefaultFraming() }
+        guard frameExecutor != nil else {
             note(TrideKitDiagnostic(
-                kind: .load, subject: "scene", message: "scene not built: the runtime handed no scene record"))
+                kind: .load, subject: "scene", message: "scene not built: load(into:) comes before attachBridge"))
+            deliverDiagnostics()
+            return
         }
-        if recordScene != nil, let notice = Self.recordGapsNotice(bridge.standardMaterialGaps) {
-            notePartialDraw(notice)
-        }
+        executorView = bridge
         releaseUnshownPictures()
-        bridgeTookRenderSettings = false
-        applyRenderSettings(to: bridge)
-        applyEnvironment(to: bridge)
-        if !pendingAdvance.isEmpty {
-            dispatcher.dispatch(mutations: pendingAdvance, bridge: bridge)
-            pendingAdvance = []
-        }
-        // Whatever an earlier tick wrote without a renderer arrives again.
-        handOutWholeFrame()
-        // The first frame, whatever the first tick moved (render settings / environment too).
+        // Read before the first step ticks: the core's lock is the queue's from then on.
+        tellMaterialRecordProblems()
+        tellFrameAlpha(to: bridge)
+        watchDynamicResolution(on: bridge)
+        // The executor's first frame is a full one: its zero-time step ticked on the build queue and applied in
+        // later turns; the view draws nothing new meanwhile.
+        firstShowStall.newShow()
+        timed("first step") { beginExecutorSettle() }
+        mainBook.attached(CACurrentMediaTime() - began)
         bridge.setNeedsRender()
     }
 
-    /// Orbit the bridge's default viewport camera around the framed asset
-    /// (`yaw` / `pitch` radians; `distanceScale` × the framing distance, 1 = as
-    /// framed). No-op before `attachBridge` or while an authored camera is active
-    /// — that camera is driven through its `/cameras/{id}` TRS instead.
+    /// Orbit the bridge's default viewport camera — the view's own — around the framed asset
+    /// (`yaw` / `pitch` radians; `distanceScale` × the framing distance, 1 = as framed; after
+    /// `useFreeCamera`, about the pose it took over). It moves whatever the View shows; the View
+    /// shows it while the scene has no known camera of its own or the free camera is on.
     @_spi(TrideTesting) public func setViewCameraOrbit(yaw: Float, pitch: Float, distanceScale: Float) {
         TrideKitThreadRule.requireMain()
         bridge?.setViewCameraOrbit(yaw: yaw, pitch: pitch, distanceScale: distanceScale)
         bridge?.setNeedsRender()
     }
 
+    /// The view looks through its own camera — the bridge's default one, the free camera:
+    /// the scene hears it as looking, and the View shows it from the next tick, a
+    /// switch of the scene's camera meanwhile included. Off: it frames a scene without a camera.
+    @_spi(TrideTesting) public var freeCamera: Bool { looksThroughOwnCamera }
+    @ObservationIgnored private var looksThroughOwnCamera = false
+
+    /// Turn the free camera on: the bridge's camera takes the pose and lens of the camera the View
+    /// shows (no jump), and the scene hears it as looking before the next tick.
+    @_spi(TrideTesting) public func useFreeCamera() {
+        TrideKitThreadRule.requireMain()
+        guard !looksThroughOwnCamera else { return }
+        bridge?.useFreeCamera()
+        looksThroughOwnCamera = true
+        pushViewport()
+    }
+
+    /// Turn the free camera off: from the next tick the View shows the scene's camera active then —
+    /// one a state machine or a binding switched to meanwhile included.
+    @_spi(TrideTesting) public func useSceneCamera() {
+        TrideKitThreadRule.requireMain()
+        guard looksThroughOwnCamera else { return }
+        looksThroughOwnCamera = false
+        pushViewport()
+    }
+
     // MARK: - Pointer input
 
-    /// The view's size in points. While no manifest camera draws, the bridge's
-    /// default camera goes with it, so the scene picks through the camera the user sees.
+    /// The view's size in points. The bridge's default camera goes with it, so the
+    /// scene picks through the camera the user sees.
     public func setViewport(size: CGSize) {
         TrideKitThreadRule.requireMain()
         viewportSize = size
@@ -713,12 +728,14 @@ public final class TrideKitScene {
         return trideScene.pick(x: Float(point.x), y: Float(point.y)).map(TrideKitHit.init)
     }
 
-    /// The view size and, while the bridge draws through its default camera, that camera.
+    /// The view size and the bridge's own camera — always, looking while `freeCamera` is on,
+    /// framing otherwise: the core chooses which camera the View shows and packs it;
+    /// nothing here reads the View or the core to decide.
     /// `onlyIfMoved`: skipped when both equal what the last call sent (the tick's check).
     private func pushViewport(onlyIfMoved: Bool = false) {
         guard viewportSize.width > 0, viewportSize.height > 0 else { return }
         var camera: TrideHostCamera?
-        if let bridge, bridge.activeCameraId == nil {
+        if let bridge {
             var position = simd_float3()
             var rotation = simd_float4(0, 0, 0, 1)
             var yfov: Float = 0
@@ -726,7 +743,8 @@ public final class TrideKitScene {
             camera = TrideHostCamera(
                 x: position.x, y: position.y, z: position.z,
                 qx: rotation.x, qy: rotation.y, qz: rotation.z, qw: rotation.w,
-                yfov: yfov
+                yfov: yfov,
+                framing: !looksThroughOwnCamera
             )
         }
         if onlyIfMoved, let sent = sentViewport, sent.size == viewportSize, sent.camera == camera { return }
@@ -745,9 +763,8 @@ public final class TrideKitScene {
     /// — kept here only to expose the API on the high-level wrapper so
     /// callers don't have to reach into `trideScene` directly.
     ///
-    /// Setting a value does **not** immediately push mutations; the
-    /// next `tick()` (from the CADisplayLink driver) will see the new
-    /// value and emit dirty pointers as appropriate.
+    /// Setting a value shows nothing by itself: the next `tick()` (from the CADisplayLink driver)
+    /// sees the new value.
     nonisolated public func setBinding(_ name: String, _ value: TrideValue) throws {
         try trideScene.setBinding(name: name, value: value)
     }
@@ -819,7 +836,7 @@ public final class TrideKitScene {
     }
 
     /// Receive the events the scene reports — on the main actor, right after their
-    /// tick's mutations went to the bridge, so the host reacts in the frame that shows them (the
+    /// tick's frame went to the view, so the host reacts in the frame that shows them (the
     /// tick ran off the main thread, the picture one display frame behind it). Handlers run in
     /// registration order; a handler must not tick the scene.
     @discardableResult
@@ -880,13 +897,12 @@ public final class TrideKitScene {
     public func play() {
         TrideKitThreadRule.requireMain()
         guard !isPlaying else { return }
-        // The loop stood (or never ran): the scroll view's move since then is no speed.
-        do {
-            try trideScene.resume()
-        } catch {
-            note(TrideKitDiagnostic(kind: .runtime, subject: "resume", message: error.localizedDescription))
-            deliverDiagnostics()
-        }
+        // A step of a frame's late rest is still on the build queue: the loop's ticks come after it.
+        landRestStep()
+        // The core lands it once no sealed tick is pending: with a step of the first frame on the build
+        // queue the call would hold the main thread for that whole step. No time moves until the wait
+        // ends, so it is told then, before the loop's first tick (`finishExecutorSettle`).
+        if executorSettle != nil { resumeDue = true } else { tellResumed() }
         let driver = TickDriver { [weak self] dtMs in
             self?.wake(dtMs: dtMs)
         }
@@ -897,7 +913,20 @@ public final class TrideKitScene {
         driver.start()
         tickDriver = driver
         isPlaying = true
+        // Until a first frame awaited is whole its executor stands (`beginExecutorSettle`).
+        if executorSettle == nil { bridge?.setFrameExecutorPaused(false) }
         TrideLog.debug("TrideKitScene", "play()")
+    }
+
+    /// The loop stood (or never ran): the scroll view's move since then is no speed.
+    func tellResumed() {
+        resumeDue = false
+        do {
+            try trideScene.resume()
+        } catch {
+            note(TrideKitDiagnostic(kind: .runtime, subject: "resume", message: error.localizedDescription))
+            deliverDiagnostics()
+        }
     }
 
     /// The view's render rate reaches the tick loop, at once when playing: the core is woken
@@ -926,113 +955,80 @@ public final class TrideKitScene {
         tickDriver?.stop()
         tickDriver = nil
         isPlaying = false
-        // No next tick is coming: a trunk the last one deferred is shown now.
-        if let bridge, dispatcher.flushDeferredTrunks(into: bridge) { bridge.setNeedsRender() }
+        bridge?.setFrameExecutorPaused(true)
+        // No tick of the loop packs a frame's late rest any more: the pump's steps do (R7), and its `apply` hears
+        // whether the last tick left some of the frame behind.
+        bridge?.pumpFrameExecutor(in: 0)
+        // What came after the last tick (a knob): no tick is coming to pack it.
+        if packDue { packStanding() }
         TrideLog.debug("TrideKitScene", "pause()")
     }
 
     /// Return the scene to how it loaded — the initial states, every binding at its declared default,
     /// the glTF's own pose — and run one zero-time step, so the initial `onEnter` actions run and their
     /// events reach the handlers like any tick's. A trigger the scene names `reset` is an ordinary
-    /// trigger: fire it with `trigger("reset")`.
+    /// trigger: fire it with `trigger("reset")`. Before the view's `onLoaded` the view is still empty when this
+    /// returns, as after `tickOnce`.
     public func reset() throws {
         TrideKitThreadRule.requireMain()
         settleFrame()
+        endFirstFrameIfWhole()
         // Signals from before the reset are of a scene that is gone: reset's step enters it afresh.
         heldSignals.removeAll()
+        untold.removeAll()
+        // The core's whole frame after the reset is a new first show (R7).
+        firstShowStall.newShow()
         try trideScene.reset()
-        // The core hands out its whole frame after a reset: what it no longer animates goes back to
-        // the scene's own value.
-        applyCurrentState(complete: true)
+        let ticked = tickAndApply(dtMs: 0)
+        // The core packs nothing of the scene reset before a tick: the step of its own a standing scene is due.
+        // A playing one has its loop's, unless it is paused before it: `pause` packs what is due.
+        if !ticked, frameExecutor != nil {
+            // A first frame still waited for steps by itself.
+            executorSettle?.owesTick = true
+            packDue = true
+            packStanding()
+        }
     }
 
-    /// Single-shot tick + dispatch. Public so smoke tests and unit
-    /// tests can drive the scene without a runloop.
+    /// One step now, its frame applied. Public so smoke tests and unit
+    /// tests can drive the scene without a runloop. Before the view's `onLoaded` the step is taken all the same and
+    /// nothing is waited for: the view is still empty when this returns and shows the scene, this step in it,
+    /// once its first frame is whole. A snapshot of that first show waits until `frameStats()` counts a
+    /// `gpuFramesTimed`, 10 s at most (a view that is not on the screen draws nothing and counts none).
     public func tickOnce(dtMs: Float) {
         TrideKitThreadRule.requireMain()
         // Synchronous whatever the mode: the frame in flight lands, then this step on this thread.
         settleFrame()
-        tickAndDispatch(dtMs: dtMs)
+        endFirstFrameIfWhole()
+        tickAndApply(dtMs: dtMs)
     }
 
     /// Replay a host script and show where it ends: the timer a
     /// host would drive — `{deltaMs, inputs}` ticks, `{until, maxMs}` waits for a scene event —
-    /// run by the Rust player in one call, its final state dispatched like one tick. The scene's
+    /// run by the Rust player in one call, its final state shown like one tick's. The scene's
     /// clock continues from there. A script the runtime cannot read stops at step 0 with the reason;
-    /// it throws only when the runtime itself fails.
+    /// it throws only when the runtime itself fails. Before the view's `onLoaded` the view is still empty when
+    /// this returns, as after `tickOnce`, and a snapshot waits as there.
     @discardableResult
     public func advance(scriptJSON: String) throws -> TrideKitAdvance {
         TrideKitThreadRule.requireMain()
         settleFrame()
+        endFirstFrameIfWhole()
         audio.hear(trideScene) { note($0) }
         pushViewport(onlyIfMoved: true)
         let result = try trideScene.advance(scriptJson: scriptJSON)
         for diagnostic in result.tick.diagnostics { note(evaluationDiagnostic(diagnostic)) }
-        if let bridge {
-            if !result.tick.mutations.isEmpty {
-                dispatcher.dispatch(mutations: result.tick.mutations, bridge: bridge)
-                dispatcher.flushDeferredTrunks(into: bridge)
-                bridge.setNeedsRender()
-            }
-            if !result.tick.bonePalettes.isEmpty {
-                dispatcher.applyBonePalettes(result.tick.bonePalettes, to: bridge)
-                bridge.setNeedsRender()
-            }
-        } else {
-            // Without a renderer the palettes go: `attachBridge` asks the core for its whole frame.
-            pendingAdvance += result.tick.mutations
-        }
+        // Without a view the state waits in the core: `attachBridge` asks for its whole frame.
+        if let bridge, frameExecutor != nil { runExecutor(on: bridge) }
         releaseUnshownPictures()
         deliverSignals()
-        TrideLog.debug("TrideKitScene", "advance: ticks=\(result.ticks) mutations=\(result.tick.mutations.count)"
-        )
+        TrideLog.debug("TrideKitScene", "advance: ticks=\(result.ticks)")
         guard let step = result.stoppedStep else { return .completed(ticks: Int(result.ticks)) }
         return .stopped(step: Int(step), reason: result.stoppedReason ?? "stopped", ticks: Int(result.ticks))
     }
 
     // MARK: - Private
 
-    /// The scene's environment on the freshly attached bridge, as the core reads it
-    /// (`TrideScene.environmentFrame()`): the numbers verbatim, and the KTX of the maps
-    /// the frame names — a preset's from TrideKit's bundled `runtime-assets`, a custom one's from
-    /// this scene's `.trd` (`assets/ibl/<uid>_ibl.ktx` lights, `<uid>_skybox.ktx` shows). Writes
-    /// under `/environments/…` reach the bridge through `PointerDispatcher` (values only).
-    private func applyEnvironment(to bridge: FilamentBridge) {
-        guard let frame = trideScene.environmentFrame() else {
-            note(TrideKitDiagnostic(kind: .load, subject: "environment", message: "the core gave no environment frame — nothing lights or shows"))
-            return
-        }
-        let lightKtx = frame.lightMapSource.flatMap { environmentKtx($0, suffix: "ibl") }
-        let skyKtx = frame.skyMapSource.flatMap { environmentKtx($0, suffix: "skybox") }
-        if frame.lightMapSource != nil, lightKtx == nil {
-            note(TrideKitDiagnostic(kind: .load, subject: frame.lightMapSource?.name ?? "environment", message: "the lighting map is missing — the scene is lit by its lights only"))
-        }
-        if frame.skyMapSource != nil, skyKtx == nil {
-            note(TrideKitDiagnostic(kind: .load, subject: frame.skyMapSource?.name ?? "environment", message: "the shown map is missing — black where it shows"))
-        }
-        bridge.applyEnvironment(FilamentBridgeEnvironmentValues(frame), lightKtx: lightKtx, skyKtx: skyKtx)
-        TrideLog.debug("TrideKitScene", "environment applied: light \(frame.light.kind), sky map \(skyKtx != nil), transparent \(frame.transparent)"
-        )
-    }
-
-    /// `<name>_<suffix>.ktx` of a map: a preset's from the bundle, a custom one's from the `.trd`.
-    private func environmentKtx(_ source: TrideEnvironmentSourceRef, suffix: String) -> Data? {
-        switch source.kind {
-        case "preset":
-            guard let preset = TrideEnvironmentPreset(rawValue: source.name) else {
-                note(TrideKitDiagnostic(kind: .load, subject: source.name, message: "unknown environment preset"))
-                return nil
-            }
-            return suffix == "ibl" ? TrideEnvironmentPresetLoader.iblData(preset) : TrideEnvironmentPresetLoader.skyboxData(preset)
-        case "custom":
-            return resourceData(named: "assets/ibl/\(source.name)_\(suffix).ktx")
-        default:
-            return nil
-        }
-    }
-
-    /// The core's pixelation grid (`pixelation_grid`) in the bridge's shape — the one grid every
-    /// host draws, whether the pass runs and its block targets.
     /// The core's default framing in the bridge's shape. A framing the core cannot give is noted
     /// once and handed back empty (`orbitDistance` 0): the bridge then keeps the camera's last pose.
     func coreDefaultFraming() -> FilamentBridgeFramingSource {
@@ -1053,78 +1049,20 @@ public final class TrideKitScene {
         }
     }
 
-    static let corePixelationGrid: FilamentBridgePixelationGridSource = { width, height, size, pixelsPerPoint in
-        let g = pixelationGrid(width: width, height: height, size: size, pixelsPerPoint: pixelsPerPoint)
-        return FilamentBridgePixelationGrid(
-            block: g.block, shiftX: g.shiftX, shiftY: g.shiftY, columns: g.columns, rows: g.rows,
-            pixelates: g.pixelates, targetColumns: g.targetColumns, targetRows: g.targetRows)
-    }
-
-    /// A zero-time step after the core was asked for its whole frame: every value handed out before
-    /// reaches the bridge again (a new bridge, or render settings re-applied over the animated ones).
-    /// The step is TrideKit's own, not the host's: its signals wait for the next step (`heldSignals`).
-    private func handOutWholeFrame() {
-        do {
-            try trideScene.requestFullFrame()
-        } catch {
-            note(TrideKitDiagnostic(kind: .runtime, subject: "requestFullFrame", message: error.localizedDescription))
-        }
-        tickAndDispatch(dtMs: 0, holdSignals: true)
-    }
-
-    /// The attached bridge was handed render settings (it no longer draws what a new view draws).
-    @ObservationIgnored
-    private var bridgeTookRenderSettings = false
-
-    /// The render settings to draw: the core lays the knobs over the scene's (no knob = the scene's
-    /// exactly); `nil` for a scene without render settings and no knob.
-    private func appliedRenderSettings() -> TrideRenderSettings? {
-        trideScene.renderSettingsWith(overrides: renderOverrides ?? TrideRenderOverrides())
-    }
-
-    /// The scene's `renderSettings` with the host's knobs, as the core lays them (the editor viewport
-    /// shows the same without knobs). The FFI hands back the normalized form (defaults resolved by
-    /// the schema), projected 1:1 onto the bridge dictionary — no host-side defaults. Absent → the
-    /// view draws as a new view does (Filament's defaults): one that took knobbed settings goes back
-    /// to the options it was made with, the schema's defaults are not what a new view draws.
-    private func applyRenderSettings(to bridge: FilamentBridge) {
-        guard let settings = appliedRenderSettings() else {
-            if bridgeTookRenderSettings {
-                bridge.restoreInitialRenderSettings()
-                bridgeTookRenderSettings = false
-            }
-            TrideLog.debug("TrideKitScene", "renderSettings: not authored — Filament defaults")
-            return
-        }
-        bridge.applyRenderSettings(RenderSettingsDictionary.make(settings))
-        bridgeTookRenderSettings = true
-        // Dynamic resolution the host turned on needs Filament's frame times: said once if none come.
-        if renderOverrides?.dynamicResolution?.enabled == true, settings.dynamicResolution.enabled {
-            bridge.watchFrameTime { [weak self] in
-                self?.note(TrideKitDiagnostic(
-                    kind: .runtime, subject: "dynamicResolution",
-                    message: "dynamic resolution is on, but this GPU backend (Metal) times no frame: Filament keeps the full resolution"))
-            }
-        }
-        TrideLog.debug("TrideKitScene", "renderSettings applied (knobs \(self.renderOverrides == nil ? "none" : "set")): aa=\(RenderSettingsDictionary.antiAliasing(settings.antiAliasing)) toneMapping=\(RenderSettingsDictionary.toneMapping(settings.toneMapping.operator)) exposure=\(settings.toneMapping.exposure) msaa=\(settings.msaa.enabled)/\(settings.msaa.sampleCount) shadows=\(settings.shadowingEnabled) dof=\(settings.depthOfField.enabled) bloom=\(settings.bloom.enabled) ssao=\(settings.ssao.enabled) ssr=\(settings.screenSpaceReflections.enabled)"
-        )
-    }
-
-    /// The archive's resource `name` (e.g. `assets/ibl/<uid>_ibl.ktx`), or `nil` — through the runtime,
-    /// the one reader of the archive.
-    private func resourceData(named name: String) -> Data? {
-        trideScene.assetBytes(uri: name)
-    }
-
-    private func applyCurrentState(complete: Bool = false) {
-        tickAndDispatch(dtMs: 0, complete: complete)
-        if bridge != nil {
-            TrideLog.debug("TrideKitScene", "applyCurrentState: pushed initial state to Filament")
+    /// Dynamic resolution the host turned on needs Filament's frame times: said once if none come. The
+    /// knobs alone decide (`temporalEffects: false` switches it off whatever they say), so no call here
+    /// waits for the core.
+    func watchDynamicResolution(on bridge: FilamentBridge) {
+        guard let knobs = renderOverrides, knobs.dynamicResolution?.enabled == true, knobs.temporalEffects != false
+        else { return }
+        bridge.watchFrameTime { [weak self] in
+            self?.note(TrideKitDiagnostic(
+                kind: .runtime, subject: "dynamicResolution",
+                message: "dynamic resolution is on, but this GPU backend (Metal) times no frame: Filament keeps the full resolution"))
         }
     }
 
-    /// Run a single runtime tick and (if a bridge is attached) push the
-    /// resulting mutations to Filament.
+    /// Run a single runtime tick and, once a view shows the scene, apply its frame.
     ///
     /// The runtime tick is **always** executed, even before the bridge
     /// has been attached — this lets headless smoke harnesses (e.g.
@@ -1133,13 +1071,11 @@ public final class TrideKitScene {
     /// which may want to set inputs and tick a few frames during cold
     /// load before the renderer is on screen.
     ///
-    /// `complete`: the core hands out its whole frame (after a reset) — see `PointerDispatcher`.
-    /// `holdSignals`: the step's signals wait for the next step's delivery (`heldSignals`).
     /// `countsTick`: a tick of the loop on the main thread, counted in the view's `frameStats`.
-    private func tickAndDispatch(dtMs: Float, complete: Bool = false, holdSignals: Bool = false, countsTick: Bool = false) {
+    /// `false`: the tick failed.
+    @discardableResult
+    func tickAndApply(dtMs: Float, countsTick: Bool = false) -> Bool {
         tickCount += 1
-        // The trunks the previous tick re-evaluated get their meshes now (PointerDispatcher).
-        if let bridge, dispatcher.flushDeferredTrunks(into: bridge) { bridge.setNeedsRender() }
         // What every input sounds like now — the step reads it.
         audio.hear(trideScene) { note($0) }
         // The camera the view draws through, before the step: tagged objects turn toward it this frame.
@@ -1152,61 +1088,70 @@ public final class TrideKitScene {
                 signposts.endInterval("tick", interval)
                 if countsTick { bridge?.countTick(nanoseconds: DispatchTime.now().uptimeNanoseconds - start) }
             }
+            if dtMs == 0, frameExecutor != nil, Self.zeroStepFailure?() == true { throw ZeroStepFailed() }
             result = try trideScene.tick(dtMs: dtMs)
         } catch {
             note(TrideKitDiagnostic(kind: .runtime, subject: "tick", message: error.localizedDescription))
             deliverDiagnostics()
-            return
+            return false
         }
         for diagnostic in result.diagnostics { note(evaluationDiagnostic(diagnostic)) }
-        if let bridge, complete || !result.mutations.isEmpty {
-            let interval = signposts.beginInterval("dispatch", "\(result.mutations.count) mutations")
-            dispatcher.dispatch(mutations: result.mutations, bridge: bridge, complete: complete)
-            // An on-demand view draws this frame; a tick that moved nothing draws none.
-            bridge.setNeedsRender()
-            signposts.endInterval("dispatch", interval)
-            // A slot that moved to a newer picture or back to its placeholder frees the old pixels.
-            releaseUnshownPictures()
-        }
-        // The skins' palettes this tick moved, after the poses they were made from.
-        if let bridge, !result.bonePalettes.isEmpty {
-            dispatcher.applyBonePalettes(result.bonePalettes, to: bridge)
-            bridge.setNeedsRender()
-        }
-        // A paused scene (a single `tickOnce`) has no next tick to wait for.
-        if !isPlaying, let bridge, dispatcher.flushDeferredTrunks(into: bridge) { bridge.setNeedsRender() }
+        if let bridge, frameExecutor != nil { runExecutor(on: bridge) }
         adaptationFrameApplied()
-        if holdSignals {
-            heldSignals += signals.drain()
-            deliverDiagnostics()
-            return
-        }
-        // After the tick's mutations reached the bridge — the host reacts this frame.
+        // After the tick's frame reached the view — the host reacts this frame.
         deliverSignals()
+        return true
     }
 
     // MARK: - The tick off the main thread
 
     /// A wake of the tick loop. On the preparation queue (`.background`): the frame the queue
-    /// finished is applied — its mutations to the bridge, then its signals to the handlers — and the
+    /// finished is applied — its packet to the view, then its signals to the handlers — and the
     /// next tick is queued; a frame not finished yet keeps the picture, queues no second tick and
     /// hands its time to the next one (TickClock's cap of two steps). On the main thread: today's step.
     func wake(dtMs: Float) {
+        guard frameExecutor != nil else {
+            step(dtMs: dtMs)
+            return
+        }
+        // The frame executor's `apply` has what the wake leaves of the display frame's share.
+        inShare { step(dtMs: dtMs) }
+    }
+
+    private func step(dtMs: Float) {
+        // The executor's first full frame is still to come: its own zero-time steps run, no time moves. The view
+        // that waited for it gone, its pump went with it: the wait ends here, and the scene ticks unshown, unless
+        // one who waited paused it.
+        if executorSettle != nil {
+            if attachedBridge == nil { continueExecutorSettle() }
+            guard executorSettle == nil, isPlaying else {
+                carriedMs = 0
+                return
+            }
+        }
         guard tickMode == .background else {
             feedAdaptation(dtMs: dtMs)
-            tickAndDispatch(dtMs: dtMs, countsTick: true)
+            tickAndApply(dtMs: dtMs, countsTick: true)
             return
         }
         preparation.wakes += 1
+        let playing = isPlaying
         if let frame = inFlight {
             guard frame.isDone else {
-                preparation.unfinished += 1
-                bridge?.countStepLate()
+                // A standing scene's pack still under way is no late step of the loop.
+                if !frame.standing {
+                    preparation.unfinished += 1
+                    bridge?.countStepLate()
+                }
                 carriedMs += dtMs
                 return
             }
             inFlight = nil
             apply(frame)
+            // A handler of the frame just shown may have paused the scene, moved its tick to the main
+            // thread or shown it in a new view, whose first whole frame is waited for: no wake would
+            // land a frame queued now.
+            if playing && !isPlaying || tickMode != .background || executorSettle != nil { return }
         }
         let cap = 2 * (tickDriver?.maxStepMs ?? TickClock.maxFrameMs)
         let step = min(dtMs + carriedMs, cap)
@@ -1217,7 +1162,7 @@ public final class TrideKitScene {
     }
 
     /// Queue a tick: what every sound sounds like and the view's camera go to the inbox, the seal
-    /// closes this tick's inputs (the main thread decides each input's tick), the queue ticks and reads what the dispatcher will need.
+    /// closes this tick's inputs (the main thread decides each input's tick), the queue ticks and prepares the packet.
     private func submit(dtMs: Float) {
         tickCount += 1
         audio.hear(trideScene) { note($0) }
@@ -1228,51 +1173,134 @@ public final class TrideKitScene {
             note(TrideKitDiagnostic(kind: .runtime, subject: "sealInputs", message: error.localizedDescription))
         }
         let frame = PreparedFrame(dtMs: dtMs)
-        let job = PrepareJob(
-            frame: frame, core: trideScene, signals: signals, plan: bridge.map { _ in dispatcher.pullPlan() })
+        let job = prepareJob(frame)
         inFlight = frame
         ScenePreparation.queue.async { job.run() }
     }
 
-    /// A frame the queue finished, on the bridge — the core is idle meanwhile (nothing is queued
-    /// until this returns). The tick's signals reach the handlers after its mutations reached the
-    /// bridge (the frame that shows them).
+    /// What a queue needs for `frame` of this scene, a tick of the loop or a step of the wait alike.
+    private func prepareJob(_ frame: PreparedFrame) -> PrepareJob {
+        PrepareJob(frame: frame, core: trideScene, signals: signals, executor: frameExecutor)
+    }
+
+    /// A step for the next portion of the executor's full frame, on the build queue
+    /// (`ScenePreparation.buildQueue`, below the shown scenes' ticks), applied by `applySettleStep`. The
+    /// scene is packed as it stands: no time, no input, no event. `ticks`: the core has not ticked for the
+    /// frame yet, or the tick for it failed — a zero-time tick, what every sound sounds like, the view's
+    /// camera and the inputs so far sealed for it here, as for a tick of the loop, its signals held as the
+    /// attach's.
+    func queueSettleStep(ticks: Bool) -> PreparedFrame {
+        let hold = Self.zeroStepHold, failure = Self.zeroStepFailure
+        if !ticks, let executor = frameExecutor {
+            let frame = PreparedFrame(dtMs: 0, standing: true)
+            let core = trideScene
+            ScenePreparation.buildQueue.async {
+                if hold?() == true { frame.finishEmpty() } else { frame.packStill(core: core, executor: executor) }
+            }
+            return frame
+        }
+        tickCount += 1
+        audio.hear(trideScene) { note($0) }
+        pushViewport(onlyIfMoved: true)
+        // A step a test holds or fails ticks nothing, and the core keeps a seal for its tick: a call that
+        // lands state at once (`resume`, `reset`, `advance`) would wait 5 s for one that never comes.
+        // Unsealed, the inputs so far land with the tick whenever it runs.
+        if hold == nil && failure == nil {
+            do {
+                try trideScene.sealInputs()
+            } catch {
+                note(TrideKitDiagnostic(kind: .runtime, subject: "sealInputs", message: error.localizedDescription))
+            }
+        }
+        let frame = PreparedFrame(dtMs: 0)
+        let job = prepareJob(frame)
+        ScenePreparation.buildQueue.async {
+            if failure?() == true {
+                frame.fail(ZeroStepFailed())
+            } else if hold?() == true {
+                frame.finishEmpty()
+            } else {
+                job.run()
+            }
+        }
+        return frame
+    }
+
+    /// A finished step of a full frame on the bridge: what it tells the app, then the executor's packet
+    /// (prepared on the queue). `false`: it failed.
+    func applySettleStep(_ frame: PreparedFrame, on bridge: FilamentBridge) -> Bool {
+        hearStep(frame)
+        guard frame.packed || frame.result != nil else {
+            // The executor counts its 10 s for a frame's rest between its `apply`s (R7).
+            applyExecutor(on: bridge)
+            return false
+        }
+        frameRestDue = false
+        if frame.ticked {
+            executorSettle?.owesTick = false
+            executorRest?.owesTick = false
+        }
+        applyExecutor(on: bridge)
+        return true
+    }
+
+    /// What a finished step tells the app, its picture apart: a tick took the inputs and the core says each
+    /// thing once, so this is due with or without a view to draw the step in. A new view asks for a full
+    /// frame, which draws what is dropped here.
+    func hearStep(_ frame: PreparedFrame) {
+        guard !frame.standing else {
+            noteStanding(frame)
+            return
+        }
+        heldSignals += frame.signals
+        noteTick(of: frame)
+    }
+
+    /// The problems of a frame the queue finished: its tick's failure or diagnostics, the executor's.
+    private func noteTick(of frame: PreparedFrame) {
+        if let result = frame.result {
+            for diagnostic in result.diagnostics { note(evaluationDiagnostic(diagnostic)) }
+        } else {
+            note(TrideKitDiagnostic(
+                kind: .runtime, subject: "tick", message: frame.failure?.localizedDescription ?? "no tick result"))
+        }
+        noteProblems(frame.problems)
+    }
+
+    /// A frame the queue finished, on the view — the core is idle meanwhile (nothing is queued
+    /// until this returns). The tick's signals reach the handlers after its packet reached the
+    /// view (the frame that shows them).
     private func apply(_ frame: PreparedFrame) {
+        guard !frame.standing else {
+            applyStanding(frame)
+            return
+        }
+        defer { packAfterLanding() }
         let start = DispatchTime.now().uptimeNanoseconds
         preparation.applied += 1
         preparation.tickNs += frame.tickNs
-        preparation.pullNs += frame.pullNs
+        preparation.packNs += frame.packNs
         bridge?.countTick(nanoseconds: frame.tickNs)
-        guard let result = frame.result else {
-            note(TrideKitDiagnostic(
-                kind: .runtime, subject: "tick", message: frame.failure?.localizedDescription ?? "no tick result"))
+        noteTick(of: frame)
+        guard frame.result != nil else {
             deliverSignals(frame.signals)
             return
         }
-        for diagnostic in result.diagnostics { note(evaluationDiagnostic(diagnostic)) }
-        if let bridge, !result.mutations.isEmpty {
-            let interval = signposts.beginInterval("dispatch", "\(result.mutations.count) mutations")
-            dispatcher.pulls = frame.pulls
-            dispatcher.dispatch(mutations: result.mutations, bridge: bridge)
-            dispatcher.pulls = nil
-            bridge.setNeedsRender()
-            signposts.endInterval("dispatch", interval)
-            releaseUnshownPictures()
+        if let bridge, frameExecutor != nil {
+            // The queue prepared the packet after its tick (`PrepareJob`).
+            executorRest?.owesTick = false
+            applyExecutor(on: bridge)
         }
-        if let bridge, !result.bonePalettes.isEmpty {
-            dispatcher.applyBonePalettes(result.bonePalettes, to: bridge)
-            bridge.setNeedsRender()
-        }
-        preparation.misses += frame.pulls.misses
         preparation.applyNs += DispatchTime.now().uptimeNanoseconds - start
         deliverSignals(frame.signals)
         adaptationFrameApplied()
     }
 
     /// The frame in flight, waited for and applied now — before a synchronous step (`tickOnce`,
-    /// `advance`, `reset`), `pause`, `pick`, a new bridge, new render knobs, a mode change
-    /// — what follows sees the core and the view in the same state.
+    /// `advance`, `reset`), `pause`, `pick`, a new bridge, a mode change — what follows sees the core
+    /// and the view in the same state.
     func settleFrame() {
+        landSettleStep()
         guard let frame = inFlight else { return }
         inFlight = nil
         let start = DispatchTime.now().uptimeNanoseconds
@@ -1294,16 +1322,23 @@ public final class TrideKitScene {
     }
 
     /// The background tick's counters since load: wakes, frames applied, wakes that found the frame
-    /// unfinished, core reads the frames missed, and ms the queue ticked and read, the main thread
-    /// applied and waited (tests, measuring hosts).
+    /// unfinished, and ms the queue ticked and prepared packets, the main thread applied and waited, the frame executor's `apply` calls, and ms: the longest call that applied it and
+    /// all such calls of one display frame on the main thread, the share a frame has; all TrideKit's work of
+    /// one display frame there, its longest draw and the attach (tests, measuring hosts).
     @_spi(TrideTesting) public func preparationReport() -> [String: Double] {
         let ms = { (ns: UInt64) in Double(ns) / 1e6 }
+        let parts = mainBook.parts.map { ("executorPart.\($0)", $1 * 1000) }
         return [
             "wakes": Double(preparation.wakes), "applied": Double(preparation.applied),
-            "unfinished": Double(preparation.unfinished), "misses": Double(preparation.misses),
-            "queueTickMs": ms(preparation.tickNs), "queuePullMs": ms(preparation.pullNs),
+            "unfinished": Double(preparation.unfinished),
+            "queueTickMs": ms(preparation.tickNs), "queuePackMs": ms(preparation.packNs),
             "applyMs": ms(preparation.applyNs), "settleWaitMs": ms(preparation.settleWaitNs),
-        ]
+            "executorApplies": Double(executorApplies),
+            "executorCallMs": frameShare.longestCall * 1000, "executorFrameMs": frameShare.longestFrame * 1000,
+            "executorShareMs": frameShare.whole * 1000,
+            "executorMainFrameMs": mainBook.longestFrame * 1000, "executorDrawMs": mainBook.longestDraw * 1000,
+            "executorAttachMs": mainBook.attach * 1000,
+        ].merging(parts) { $1 }
     }
 
     /// The frames of the view the scene is shown in, counted since that view took the scene: drawn,
@@ -1348,8 +1383,9 @@ public final class TrideKitScene {
     /// Queue a problem for `subscribeDiagnostics` and log it — each `(kind, subject, message)` once per
     /// scene: a binding that fails every step is reported once, not sixty times a second.
     /// The core's notices are in the log already (`CoreNotices.pull`): `logged` keeps them out of it.
-    func note(_ diagnostic: TrideKitDiagnostic, logged: Bool = true) {
-        guard reportedDiagnostics.insert(diagnostic.description).inserted else { return }
+    /// `again`: a problem whose own rule says when it is told once (`FirstShowStall`), not the scene's.
+    func note(_ diagnostic: TrideKitDiagnostic, logged: Bool = true, again: Bool = false) {
+        guard reportedDiagnostics.insert(diagnostic.description).inserted || again else { return }
         if logged { TrideLog.warning("Diagnostics", diagnostic.description) }
         pendingDiagnostics.append(diagnostic)
     }
@@ -1378,14 +1414,20 @@ public final class TrideKitScene {
         return TrideKitSubscription(id: nextSubscriptionId)
     }
 
-    /// Hand this tick's scene signals to the handlers, in the runtime's order. Iterates over
-    /// snapshots, so a handler may unsubscribe (itself or others) while being called.
+    /// Hand this tick's scene signals to the handlers, in the runtime's order. One loop tells them all: when
+    /// a handler steps the scene, every handler hears the signal at hand and the rest of its step before the new
+    /// step's; when it resets the scene, the signal at hand, then the new life. The handlers of one signal are a
+    /// snapshot, so a handler may unsubscribe (itself or others) while being called.
     private func deliverSignals(_ raised: [SceneSignal]? = nil) {
-        deliverDiagnostics()
-        let held = heldSignals
+        // Queued before the problems are told: their handler may step or reset the scene too.
+        untold += heldSignals + (raised ?? signals.drain())
         heldSignals.removeAll()
-        for signal in held + (raised ?? signals.drain()) {
-            switch signal {
+        deliverDiagnostics()
+        guard !telling else { return }
+        telling = true
+        defer { telling = false }
+        while !untold.isEmpty {
+            switch untold.removeFirst() {
             case .event(let event):
                 for entry in eventHandlers { entry.handler(event) }
             case .stateChange(let change):
@@ -1400,9 +1442,8 @@ struct PreparationCounters {
     var wakes = 0
     var applied = 0
     var unfinished = 0
-    var misses = 0
     var tickNs: UInt64 = 0
-    var pullNs: UInt64 = 0
+    var packNs: UInt64 = 0
     var applyNs: UInt64 = 0
     var settleWaitNs: UInt64 = 0
 }
@@ -1459,7 +1500,7 @@ public struct MissingBindingsError: LocalizedError, Equatable {
     }
 }
 
-/// A view could not build the scene: the runtime handed it no scene record. `reason` is the
+/// A view could not build the scene: the runtime handed it no frames. `reason` is the
 /// runtime's words; the scene itself stays usable (its state, bindings and signals).
 public struct TrideKitSceneNotBuiltError: LocalizedError, Equatable {
     public let reason: String

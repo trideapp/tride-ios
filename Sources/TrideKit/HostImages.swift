@@ -8,8 +8,8 @@
 /// ## Internal
 /// - `HostPicture` — one picture as straight-alpha sRGB RGBA8; `HostImageKey` — `(name, revision)`.
 /// - `HostImageDecoder` — ImageIO, at most 2048 px a side, turned by its EXIF orientation.
-/// - `HostImageStore` — the one store of the app's pictures (R-OneLookupPath): photo slots read it,
-///   later the environment and L-system pens.
+/// - `HostImageStore` — the one store of the app's pictures (R-OneLookupPath): the frame executor asks it
+///   for the revision a packet names.
 /// - `HostImageRequests` — the latest request per input wins; an older decode is dropped.
 ///
 /// ## Non-obvious constraints
@@ -192,7 +192,7 @@ enum HostImageDecoder {
 }
 
 /// The one store of the app's pictures by `(name, revision)` (R-OneLookupPath). Its owner lets a
-/// picture go once no slot shows it and its input no longer shows that revision.
+/// picture go once its input no longer shows that revision.
 final class HostImageStore {
     private var pictures: [HostImageKey: HostPicture] = [:]
 
